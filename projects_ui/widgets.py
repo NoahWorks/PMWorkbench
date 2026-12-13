@@ -518,8 +518,8 @@ def mark_query(text: str, query: str) -> str:
 def _meta_line(project, with_code_label: bool = False) -> str:
     """拼「代号 · 主机厂 · 工厂 · 客户」，客户名已包含在前几项里就不再重复。
 
-    实际数据里 plant 常写成 "Valeo Issoire"、customer 是 "Valeo"，
-    直接拼会显示成 "Valeo Issoire · Valeo"，看着像重复登记。
+    实际数据里 plant（工厂）和 customer（客户）经常有包含关系，
+    直接拼会显示成「某厂 · 某客户」，看着像重复登记，这里按包含关系去重。
     """
     vals = []
     if project.code:

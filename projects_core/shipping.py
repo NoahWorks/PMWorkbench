@@ -49,10 +49,10 @@ def norm_dest(value: str) -> str:
     return DEST_ALIAS.get((value or "").strip().lower(), "domestic")
 
 HEAD_FIELDS = [
-    ('project',     '项目',        'text',  True,  '如 SVW CMP Link Rod'),
+    ('project',     '项目',        'text',  True,  '如 星海 A1 连杆总成'),
     ('dest_type',   '发货地',      'select', True, '国内使用收货单，国外使用箱单发票'),
-    ('customer',    '收货工厂',    'text',  True,  '如 温岭法雷奥 / Valeo Issoire'),
-    ('destination', '目的地',      'text',  False, '如 法国 Issoire'),
+    ('customer',    '收货工厂',    'text',  True,  '如 示例一厂 / 示例二厂'),
+    ('destination', '目的地',      'text',  False, '如 华东仓 / 海外仓'),
     ('carrier',     '承运方式',    'select', False, 'DHL / FedEx / 海运 …'),
     ('tracking',    '运单号',      'text',  False, ''),
     ('plan_date',   '计划发货日',  'date',  True,  ''),
@@ -67,7 +67,7 @@ HEAD_FIELDS = [
 ]
 
 ITEM_FIELDS = [
-    ('part_no',       '零件号',      'text',   True,  '如 WDB6895'),
+    ('part_no',       '零件号',      'text',   True,  '如 P-1001'),
     ('part_name',     '零件名称',    'text',   False, '中文名，如 连杆'),
     ('name_en',       '英文名称',    'text',   False, '收货单用，如 Linkrod'),
     ('qty',           '发货数量',    'number', True,  ''),

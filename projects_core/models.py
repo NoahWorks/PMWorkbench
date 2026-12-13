@@ -93,7 +93,7 @@ class Project:
     name: str = ""                # 项目名（必填）
     code: str = ""                # 客户项目代号，如 CMP / X82 / E10
     oem: str = ""                 # 终端主机厂 Stellantis / Renault / VW...
-    plant: str = ""               # 发货工厂 Valeo ISSOIRE / 法国
+    plant: str = ""               # 发货工厂，如 示例一厂 / 海外仓
     status: str = "在研"          # 在研 / 样件 / 量产 / 暂停 / 已取消 / 未登记
     customer: str = ""            # 客户
     start_date: str = ""

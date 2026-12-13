@@ -278,10 +278,10 @@ class NewProjectDialog(QDialog):
             col.addWidget(box)
             return box
 
-        add(col_a, "name", "项目名", "如 SVW CMP Link Rod", required=True)
+        add(col_a, "name", "项目名", "如 星海 A1 连杆总成", required=True)
         add(col_a, "project_no", "编号", "内部编号，选填")
         add(col_a, "code", "客户代号", "客户项目代号，如 CMP / X82")
-        add(col_a, "plant", "发货工厂", "Valeo Issoire / 温岭法雷奥")
+        add(col_a, "plant", "发货工厂", "如 示例一厂 / 示例二厂")
         add(col_b, "customer", "客户", "如：法雷奥")
         add(col_b, "mold_supplier", "模具开发商", "每行一个，可注明负责范围")
         add(col_b, "mold_po", "模具 PO", "收到模具 PO 后填写编号，未收到留空")
@@ -322,7 +322,7 @@ class NewProjectDialog(QDialog):
         btn_pick.clicked.connect(self._pick_parts)
         part_head.addWidget(btn_pick)
         layout.addLayout(part_head)
-        self.parts_edit = self._multiline("WDB6895 | 主连杆 | 120mm\nWDB6898 | 从连杆 | 98mm")
+        self.parts_edit = self._multiline("P-1001 | 主连杆 | 120mm\nP-1002 | 从连杆 | 98mm")
         layout.addWidget(self.parts_edit)
         ms_head = QHBoxLayout()
         ms_head.addWidget(self._hint("开发节点"))

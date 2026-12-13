@@ -198,7 +198,7 @@ def _fmt_time(iso: str) -> str:
 def _short_place(path: str) -> str:
     """归档位置简写，完整路径放悬停提示。
 
-      _生成文件/CPK-PPK/CPK-第一次脱拔力 - WDB6895.xlsx → CPK-PPK
+    _生成文件/CPK-PPK/CPK-示例特性 - P-1001.xlsx → CPK-PPK
       _生成文件/收货单/SHP-20261203-01_20261203_002546.pdf → 收货单
 
     规则：先去掉文件名；项目名（去掉目录名的编号前缀）+ 最细一级分类；
@@ -566,7 +566,7 @@ class CpkPage(QWidget):
                 elif key == "decimals":
                     w.setPlaceholderText("自动")
                 elif key == "part_no":
-                    w.setPlaceholderText("如 WDB6895")
+                    w.setPlaceholderText("如 P-1001")
                     w.setToolTip("该行报告的零件号")
                 elif key == "part_desc":
                     w.setPlaceholderText("如 LINK ASSY LHD")
