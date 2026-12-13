@@ -282,7 +282,7 @@ class NewProjectDialog(QDialog):
         add(col_a, "project_no", "编号", "内部编号，选填")
         add(col_a, "code", "客户代号", "客户项目代号，如 CMP / X82")
         add(col_a, "plant", "发货工厂", "如 示例一厂 / 示例二厂")
-        add(col_b, "customer", "客户", "如：法雷奥")
+        add(col_b, "customer", "客户", "如：示例客户甲")
         add(col_b, "mold_supplier", "模具开发商", "每行一个，可注明负责范围")
         add(col_b, "mold_po", "模具 PO", "收到模具 PO 后填写编号，未收到留空")
         add(col_b, "mold_isr", "认可时间", "yyyy-MM-dd，选填")

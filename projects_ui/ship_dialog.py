@@ -131,7 +131,7 @@ class ShipDialog(QDialog):
         row("dest_type", "发货地 *", combo_dest)
 
         for key, label, placeholder in (
-            ("customer", "收货工厂 *", "如：温岭法雷奥"),):
+                 ("customer", "收货工厂 *", "如：示例客户 / 示例一厂"),):
             edit = QLineEdit()
             edit.setObjectName("field")
             edit.setPlaceholderText(placeholder)
