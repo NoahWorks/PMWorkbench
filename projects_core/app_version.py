@@ -5,8 +5,8 @@
 
 from __future__ import annotations
 
-__version__ = "1.2.1"
-BUILD_DATE = "2026-12-14"
+__version__ = "1.2.2"
+BUILD_DATE = "2026-12-13"
 
 
 def version_text() -> str:
