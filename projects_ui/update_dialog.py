@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QProgressBar,
                                QPushButton, QTextEdit, QVBoxLayout)
@@ -32,16 +32,19 @@ def _human(n: int) -> str:
 class UpdateDialog(QDialog):
     """info 见 updatecheck.github_latest/fetch_manifest 的返回值。"""
 
-    def __init__(self, parent, root: Path, info: dict):
+    def __init__(self, parent, root: Path, info: dict, auto: bool = False):
         super().__init__(parent)
         from projects_core.app_version import __version__ as current
         self.root = Path(root)
         self.info = info
+        self.auto = bool(auto)
         self.current = current
         self.version = str(info.get("version") or "")
         self.asset = updatecheck.pick_asset(info)
         self._worker: Worker | None = None
         self._downloaded: Path | None = None
+        self._countdown = 0
+        self._timer: QTimer | None = None
 
         self.setWindowTitle(f"发现新版本 v{self.version}")
         self.setMinimumWidth(560)
@@ -97,6 +100,33 @@ class UpdateDialog(QDialog):
         row.addWidget(self.btn_install)
         lay.addLayout(row)
 
+        if self.auto and self.asset:
+            self._begin_countdown()
+
+    def _begin_countdown(self):
+        """自动更新模式：倒计时结束就下载+安装，用户不点任何按钮。"""
+        self._countdown = 10
+        self.btn_later.setText("取消自动更新")
+        self.tip.setText(f"{self._countdown} 秒后自动下载并升级（点按钮可取消）")
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start()
+
+    def _tick(self):
+        self._countdown -= 1
+        if self._countdown <= 0:
+            if self._timer is not None:
+                self._timer.stop()
+            self._start_download()
+            return
+        self.tip.setText(f"{self._countdown} 秒后自动下载并升级（点按钮可取消）")
+
+    def reject(self):        # noqa: D401  覆盖：取消倒计时再关闭
+        if self._timer is not None:
+            self._timer.stop()
+        super().reject()
+
     # ---------- 下载 ----------
 
     def _open_page(self):
@@ -107,6 +137,9 @@ class UpdateDialog(QDialog):
     def _start_download(self):
         if not self.asset:
             return
+        if self._timer is not None:
+            self._timer.stop()
+        self.btn_later.setText("稍后")
         self.btn_install.setEnabled(False)
         self.btn_later.setEnabled(False)
         self.progress.setVisible(True)
@@ -168,10 +201,11 @@ class UpdateDialog(QDialog):
                       f"安装目录里没有更新脚本：\n{app_dir}\n\n"
                       "请手动解压安装包覆盖，或从完整包里恢复 Update.ps1。")
             return
-        if not Msg.ask(self, "开始更新",
-                       f"即将关闭软件并运行更新脚本，把 v{self.version} 覆盖到：\n{app_dir}\n\n"
-                       "数据目录不会动。现在开始吗？"):
-            return
+        if not self.auto:
+            if not Msg.ask(self, "开始更新",
+                           f"即将关闭软件并运行更新脚本，把 v{self.version} 覆盖到：\n{app_dir}\n\n"
+                           "数据目录不会动。现在开始吗？"):
+                return
         args = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
                 "-File", str(updater)]
         flags = 0

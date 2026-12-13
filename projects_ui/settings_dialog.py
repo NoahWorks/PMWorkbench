@@ -64,6 +64,7 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.settings = settings
         self.on_changed = on_changed          # 回收站里恢复了数据后，通知外界刷新界面
+        self._portal_guard = False
         self.worker: Worker | None = None
         self._test_worker: Worker | None = None
         self._found: str | None = known
@@ -141,6 +142,17 @@ class SettingsDialog(QDialog):
         safe_row.addStretch()
         layout.addLayout(safe_row)
 
+        layout.addSpacing(8)
+
+        # ---------- 门户页面 ----------
+        layout.addWidget(self._h1("门户页面"))
+        self.chk_portal = QCheckBox("显示「门户」页面（开启需验证门户登录）")
+        self.chk_portal.setChecked(self._portal_enabled())
+        self.chk_portal.toggled.connect(self._on_portal_toggled)
+        layout.addWidget(self.chk_portal)
+        layout.addWidget(self._note(
+            "门户页面默认隐藏。开启时输入门户账号密码并联网验证，验证通过后立即显示；"
+            "关闭只隐藏页面，已保存的登录信息保留。", faint=True))
         layout.addSpacing(8)
 
         # ---------- LibreOffice 路径 ----------
@@ -303,6 +315,12 @@ class SettingsDialog(QDialog):
         row_repo.addWidget(QLabel("GitHub 更新仓库"))
         row_repo.addWidget(self.update_repo, 1)
         layout.addLayout(row_repo)
+        self.chk_auto_check = QCheckBox("启动时自动检查更新（6 小时内只查一次，没有新版不打扰）")
+        self.chk_auto_check.setChecked(bool(self.settings.get("update_auto_check", True)))
+        self.chk_auto_install = QCheckBox("发现新版后自动下载并升级（10 秒倒计时，期间可取消）")
+        self.chk_auto_install.setChecked(bool(self.settings.get("update_auto_install", True)))
+        layout.addWidget(self.chk_auto_check)
+        layout.addWidget(self.chk_auto_install)
         note = QLabel("模板位于数据目录的 <b>_模板</b> 文件夹，可直接替换为公司最新版本，软件升级时不会覆盖。")
         note.setWordWrap(True)
         note.setStyleSheet(f"font-size: 12px; color: {C['text_faint']};")
@@ -434,6 +452,52 @@ class SettingsDialog(QDialog):
             Msg.info(self, "存储位置已更新",
                      "已保存新的存储位置。请关闭软件后重新打开，新的位置才会生效。")
         return True
+
+    def _portal_enabled(self) -> bool:
+        value = self.settings.get("portal_visible", None)
+        if value is None:
+            try:
+                from projects_core.srm.settings import SrmConfig
+                value = SrmConfig(self.settings.root).configured
+            except Exception:      # noqa: BLE001  配置读不出来按未启用
+                value = False
+        return bool(value)
+
+    def _on_portal_toggled(self, checked: bool) -> None:
+        if self._portal_guard:
+            return
+        if not checked:
+            self.settings.set("portal_visible", False)
+            self.settings.save()
+            self._notify_portal(False)
+            return
+        # 勾选只是一次请求：先回退，验证通过后再真正打开
+        self._portal_guard = True
+        self.chk_portal.setChecked(False)
+        self._portal_guard = False
+        from .portal_verify_dialog import PortalVerifyDialog
+        dlg = PortalVerifyDialog(self.settings.root, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.settings.set("portal_visible", True)
+        self.settings.save()
+        self._portal_guard = True
+        self.chk_portal.setChecked(True)
+        self._portal_guard = False
+        self._notify_portal(True)
+
+    def _notify_portal(self, enabled: bool) -> None:
+        shell = self.parent()
+        setter = getattr(shell, "set_portal_enabled", None)
+        if callable(setter):
+            setter(enabled)
+        page = getattr(shell, "pages", {}).get("srm") if shell else None
+        refresh = getattr(page, "refresh", None)
+        if callable(refresh):
+            try:
+                refresh()
+            except Exception:      # noqa: BLE001  刷新失败不影响开关
+                pass
 
     def _open_backup_dir(self):
         folder = Path(self.settings.root) / "_备份"
@@ -643,6 +707,8 @@ class SettingsDialog(QDialog):
         self.settings.set("reminder_noon", bool(self.chk_noon.isChecked()))
         self.settings.set("reminder_evening", bool(self.chk_evening.isChecked()))
         self.settings.set("update_repo", self.update_repo.text().strip())
+        self.settings.set("update_auto_check", bool(self.chk_auto_check.isChecked()))
+        self.settings.set("update_auto_install", bool(self.chk_auto_install.isChecked()))
 
     def _test_reminder(self):
         self._reminder_values()

@@ -521,6 +521,13 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:      # noqa: BLE001  提醒失败不影响启动
         import logging
         logging.getLogger("pmworkbench").warning("到期提醒启动失败：%s", exc)
+
+    # 自动更新：启动 8 秒后检查一次（6 小时内不重复），有新版本直接进入更新流程
+    try:
+        QTimer.singleShot(8000, win.auto_check_update)
+    except Exception as exc:      # noqa: BLE001  更新检查失败不影响使用
+        import logging
+        logging.getLogger("pmworkbench").warning("自动更新启动失败：%s", exc)
     # 「跟随系统」时，运行中系统切深浅色要立刻生效
     install_scheme_watcher(app, holder, on_scheme)
     code = app.exec()

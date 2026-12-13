@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-__version__ = "1.1.9"
+__version__ = "1.2.0"
 BUILD_DATE = "2026-12-13"
 
 

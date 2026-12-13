@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -98,6 +99,10 @@ def github_latest(repo: str, timeout: float = 10.0) -> dict:
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             raise ValueError(f"仓库 {repo} 不存在，或还没有发布 Release") from exc
+        if exc.code in (403, 429):
+            # 匿名 API 有每小时 60 次的限制（多人共用出口 IP 时容易撞上），
+            # 退回网页版：从 releases/latest 的跳转地址拿 tag，再抓附件列表。
+            return _github_latest_html(repo, timeout)
         raise ValueError(f"GitHub 返回 HTTP {exc.code}") from exc
     except urllib.error.URLError as exc:
         raise ValueError(f"连不上 GitHub：{exc.reason}") from exc
@@ -119,6 +124,45 @@ def github_latest(repo: str, timeout: float = 10.0) -> dict:
     return {"version": version, "notes": str(data.get("body") or "").strip(),
             "page": str(data.get("html_url") or ""), "assets": assets,
             "source": "github", "repo": repo}
+
+
+def _github_latest_html(repo: str, timeout: float = 10.0) -> dict:
+    """API 被限流时的兜底：只读网页，不登录、不需要令牌。"""
+    req = urllib.request.Request(f"https://github.com/{repo}/releases/latest",
+                                 headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:   # noqa: S310 仅 https
+            final = resp.geturl()
+    except urllib.error.URLError as exc:
+        raise ValueError(f"连不上 GitHub：{exc.reason}") from exc
+    m = re.search(r"/releases/tag/([^/?#]+)", final)
+    if not m:
+        raise ValueError(f"仓库 {repo} 还没有发布 Release")
+    tag = urllib.parse.unquote(m.group(1))
+    version = tag.lstrip("vV")
+    page = f"https://github.com/{repo}/releases/tag/{tag}"
+    assets = []
+    try:
+        areq = urllib.request.Request(
+            f"https://github.com/{repo}/releases/expanded_assets/{tag}",
+            headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(areq, timeout=timeout) as resp:  # noqa: S310
+            html = resp.read(512 * 1024).decode("utf-8", "replace")
+    except urllib.error.URLError:
+        html = ""
+    seen = set()
+    for href in re.findall(r'href="([^"]+/releases/download/[^"]+)"', html):
+        path = urllib.parse.urlparse(href).path
+        if not path.lower().endswith(".zip"):
+            continue
+        name = urllib.parse.unquote(path.rsplit("/", 1)[-1])
+        if name in seen:
+            continue
+        seen.add(name)
+        url = href if href.startswith("http") else "https://github.com" + href
+        assets.append({"name": name, "url": url, "size": 0})
+    return {"version": version, "notes": "", "page": page, "assets": assets,
+            "source": "github-html", "repo": repo}
 
 
 def pick_asset(info: dict) -> dict | None:

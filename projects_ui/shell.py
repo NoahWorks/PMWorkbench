@@ -35,6 +35,7 @@ from .mold_page import MoldPage
 from .settings_dialog import SettingsDialog
 from .shipping_page import ShippingPage
 from projects_core.srm import Store as SrmStore
+from projects_core.srm.settings import SrmConfig
 from .srm_page import SrmPage
 from . import msg as Msg
 from . import theme as Theme
@@ -43,7 +44,7 @@ from .worker import Worker
 from .titlebar import FramelessWindow
 from .worker import Worker, running as _running_threads, request_stop, wait_threads
 
-NAV_ITEMS = [("srm", "Valeo 门户"), ("dashboard", "时间线"), ("projects", "项目库"),
+NAV_ITEMS = [("srm", "门户"), ("dashboard", "时间线"), ("projects", "项目库"),
              ("molds", "模具开发"), ("shipping", "发货管理"), ("cpk", "CPK / PPK")]
 
 #: 侧栏收起后只显示一个字（汉字宽度稳定，不用图标资源）
@@ -144,6 +145,10 @@ class ShellWindow(FramelessWindow):
             btn.clicked.connect(lambda _checked=False, k=key: self.switch_to(k))
             nav_layout.addWidget(btn)
             self.nav_buttons[key] = btn
+
+        # 门户页面默认隐藏；已配置过门户账号的老用户自动保持可见（迁移逻辑在 _portal_enabled）
+        self._portal_shown = self._portal_enabled()
+        self.nav_buttons["srm"].setVisible(self._portal_shown)
         nav_layout.addStretch()
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.HLine)
@@ -427,39 +432,68 @@ class ShellWindow(FramelessWindow):
         self.version.extra += 1
         self.pages["projects"].refresh()
 
-    def _check_update(self):
-        """O11：按设置的 GitHub 仓库 / 更新源.txt 检查更新（后台线程，不卡界面）。"""
+    def _check_update(self, silent: bool = False, auto: bool = False):
+        """O11：按设置的 GitHub 仓库 / 更新源.txt 检查更新（后台线程，不卡界面）。
+
+        silent=True 是启动自动检查：失败和新版本提示都走对话框，没新版本就不打扰；
+        auto=True 会把「下载并升级」交给 UpdateDialog 倒计时自动执行。
+        """
         from projects_core import updatecheck
-        from projects_core.errtext import explain
         source = str(self.settings.get("update_repo", "") or "").strip()
         source = source or updatecheck.source_url(self.root)
         if not source:
+            if silent:
+                return
             Msg.info(self, "尚未配置更新源",
-                     "软件不会主动联网。请任选一种方式：\n\n"
-                     "1）在「设置 → 关于」里填写 GitHub 仓库，如 yourname/PMWorkbench；\n"
+                     "请任选一种方式：\n\n"
+                     "1）在「设置 → 关于」里填写 GitHub 仓库，如 owner/repo；\n"
                      "2）在数据目录放一份「更新源.txt」，第一行写 owner/repo 或更新清单地址：\n"
                      f"{self.root}\n\n"
                      "GitHub 仓库发布 Release 时会自动读取 tag、说明和 zip 安装包。")
             return
+        self._checking = {"silent": silent, "auto": auto}
         self._update_worker = Worker(updatecheck.check, self.root, source)
         self._update_worker.done.connect(self._on_update_checked)
         self._update_worker.start()
+
+    def auto_check_update(self):
+        """启动后调用：6 小时内只查一次；开关关掉或没配置就跳过。"""
+        import datetime as _dt
+        if not self.settings.get("update_auto_check", True):
+            return
+        last = str(self.settings.get("update_last_check", "") or "")
+        try:
+            prev = _dt.datetime.fromisoformat(last)
+        except ValueError:
+            prev = None
+        if prev is not None and (_dt.datetime.now() - prev).total_seconds() < 6 * 3600:
+            return
+        try:
+            self.settings.set("update_last_check", _dt.datetime.now().isoformat(timespec="seconds"))
+        except OSError:
+            pass
+        self._check_update(silent=True,
+                           auto=bool(self.settings.get("update_auto_install", True)))
 
     def _on_update_checked(self, info, error):
         from projects_core import app_version
         from projects_core import updatecheck
         from projects_core.errtext import explain
         from projects_ui.update_dialog import UpdateDialog
+        silent = bool((getattr(self, "_checking", {}) or {}).get("silent"))
+        auto = bool((getattr(self, "_checking", {}) or {}).get("auto"))
         if error is not None:
-            Msg.error(self, "检查更新失败", explain(error))
+            if not silent:
+                Msg.error(self, "检查更新失败", explain(error))
             return
         remote = str((info or {}).get("version", "")).strip()
         current = app_version.__version__
         if not remote or not updatecheck.is_newer(remote, current):
-            Msg.info(self, "已是最新版本",
-                     f"当前版本 v{current}" + (f"，更新源最新 v{remote}。" if remote else "。"))
+            if not silent:
+                Msg.info(self, "已是最新版本",
+                         f"当前版本 v{current}" + (f"，更新源最新 v{remote}。" if remote else "。"))
             return
-        UpdateDialog(self, self.root, info).exec()
+        UpdateDialog(self, self.root, info, auto=auto).exec()
 
     def _menu_about(self):
         from projects_core.app_version import version_text
@@ -893,7 +927,33 @@ class ShellWindow(FramelessWindow):
             if callable(refresh):
                 refresh()
 
+    def _portal_enabled(self) -> bool:
+        """门户页面是否显示。设置项缺失时按「已配置门户账号」迁移，老用户不受影响。"""
+        value = self.settings.get("portal_visible", None)
+        if value is None:
+            try:
+                value = SrmConfig(self.root).configured
+            except Exception:      # noqa: BLE001  配置读不出来按未启用
+                value = False
+            self.settings.set("portal_visible", bool(value))
+            try:
+                self.settings.save()
+            except OSError:
+                pass
+        return bool(value)
+
+    def set_portal_enabled(self, enabled: bool) -> None:
+        """设置页验证通过后调用：立即显示 / 隐藏门户入口。"""
+        self._portal_shown = bool(enabled)
+        btn = self.nav_buttons.get("srm")
+        if btn is not None:
+            btn.setVisible(self._portal_shown)
+        if not self._portal_shown and self.stack.currentWidget() is self.pages.get("srm"):
+            self.switch_to("dashboard")
+
     def switch_to(self, key: str):
+        if key == "srm" and not self._portal_shown:
+            key = "dashboard"
         self.stack.setCurrentWidget(self.pages[key])
         for k, btn in self.nav_buttons.items():
             btn.setChecked(k == key)
