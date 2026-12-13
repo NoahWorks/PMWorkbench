@@ -1,0 +1,548 @@
+"""SQLite 存储层：索引-实体分离，数据库可随时重建。"""
+from __future__ import annotations
+
+import os
+import sqlite3
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+from .client import ProcessRow, ProcessDetail, StageItem
+from . import changes as changes_mod
+from .. import trash
+
+#: 门户已删除的零件进回收站时用的类型
+TRASH_KIND = "srm_process"
+#: 回收站里存放门户零件数据的文件名（与 meta.json 同目录）
+SRM_DB_NAME = "valeo_srm.sqlite"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS pqa_process (
+    process_id      TEXT PRIMARY KEY,
+    project         TEXT, type TEXT, part_no TEXT, part_desc TEXT, rev_level TEXT,
+    orgaloc         TEXT, supplier TEXT,
+    vrf             TEXT, tooling_launch TEXT, supplier_fpdr TEXT, is_validation TEXT,
+    soco            TEXT, svrf TEXT, desv TEXT, prov TEXT, sisv TEXT, pqag TEXT, sl TEXT,
+    pqa_process_no  TEXT, part_name TEXT, has_electronics TEXT,
+    segment_code    TEXT, complexity TEXT,
+    soco_date TEXT, svrf_date TEXT, desv_date TEXT, prov_date TEXT,
+    sisv_date TEXT, pqag_date TEXT, sl_date TEXT,
+    soco_id TEXT, svrf_id TEXT, desv_id TEXT, prov_id TEXT, sisv_id TEXT, pqag_id TEXT, sl_id TEXT,
+    fetched_at      TEXT
+);
+
+CREATE TABLE IF NOT EXISTS pqa_item (
+    item_id     TEXT,
+    process_id  TEXT,
+    stage       TEXT,
+    seq         TEXT,
+    name        TEXT,
+    performed_at TEXT,
+    status      TEXT,
+    action_date TEXT,
+    deadline    TEXT,
+    plan_date   TEXT,
+    url         TEXT,
+    fetched_at  TEXT,
+    PRIMARY KEY (process_id, stage, item_id, seq)
+);
+
+-- 用户手填的「计划完成时间」单独存一份：同步重写事项时永远以它为准，
+-- 不随门户数据被删掉，也不会被自动计算值覆盖。
+CREATE TABLE IF NOT EXISTS pqa_item_manual (
+    process_id  TEXT NOT NULL,
+    stage       TEXT NOT NULL,
+    item_id     TEXT NOT NULL,
+    seq         TEXT NOT NULL,
+    plan_date   TEXT NOT NULL,
+    PRIMARY KEY (process_id, stage, item_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_item_process ON pqa_item(process_id);
+CREATE INDEX IF NOT EXISTS idx_proc_part ON pqa_process(part_no);
+"""
+
+
+class StoreWriteError(RuntimeError):
+    """门户数据整批写入失败，已整体回滚。信息是面向用户的中文说明。"""
+
+
+def _reason(exc: BaseException) -> str:
+    """把写入异常压成一句中文原因（不出现英文原文与堆栈）。"""
+    if isinstance(exc, sqlite3.OperationalError):
+        text = str(exc).lower()
+        if "locked" in text or "busy" in text:
+            return "数据库正被占用"
+        if "disk" in text or "full" in text:
+            return "磁盘空间不足"
+        return "数据库无法写入"
+    if isinstance(exc, sqlite3.Error):
+        return "数据库写入失败"
+    if isinstance(exc, PermissionError):
+        return "没有写入权限"
+    if isinstance(exc, OSError):
+        return "文件无法写入"
+    if isinstance(exc, ValueError):
+        return str(exc) or "数据不完整"
+    return "写入失败"
+
+
+#: 门户库结构版本。SCHEMA 或 _migrate 有改动时加一，老库下次打开会重跑建表。
+_SCHEMA_VERSION = "2"
+
+
+class Store:
+    def __init__(self, path: str):
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        self.path = path
+        self.conn = sqlite3.connect(path, timeout=10)
+        self.conn.row_factory = sqlite3.Row
+        # 与 ProjectDatabase 对齐：同步时后台线程写、界面线程读，不加 WAL 容易
+        # database is locked（门户抓取线程 + 页面刷新会撞车）
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA busy_timeout=15000")
+        # DDL 只在 schema 版本不一致时执行：每次构造都跑 executescript 会拿写锁，
+        # 后台同步线程与界面刷新恰好同时开库时会互相等待。
+        try:
+            row = self.conn.execute(
+                "SELECT value FROM meta WHERE key='schema_version'").fetchone()
+            current = row["value"] if row else None
+        except sqlite3.Error:
+            current = None
+        if current != _SCHEMA_VERSION:
+            self.conn.executescript(SCHEMA)
+            self._migrate()
+            changes_mod.ensure_schema(self.conn)
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version',?)",
+                (_SCHEMA_VERSION,))
+            self.conn.commit()
+
+    def _migrate(self):
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(pqa_item)")}
+        if "plan_date" not in cols:   # 老库补列：手动填的计划完成时间
+            self.conn.execute("ALTER TABLE pqa_item ADD COLUMN plan_date TEXT DEFAULT ''")
+        if "url" not in cols:         # 老库补列：事项门户页地址
+            self.conn.execute("ALTER TABLE pqa_item ADD COLUMN url TEXT DEFAULT ''")
+
+    def close(self):
+        self.conn.close()
+
+    # ---- meta ----
+    def set_meta(self, key: str, value: str):
+        self.conn.execute("INSERT INTO meta(key,value) VALUES(?,?) "
+                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+        self.conn.commit()
+
+    def get_meta(self, key: str, default: str = "") -> str:
+        row = self.conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else default
+
+    # ---- 写入 ----
+    def save(self, rows: list[ProcessRow], details: dict[str, ProcessDetail],
+             items: dict[str, dict[str, list[StageItem]]]) -> tuple[int, int]:
+        """整批写入抓取结果（全有或全无）。返回 (写入的零件数, 写入的事项数)。
+
+        写入规则（都是为了不丢数据）：
+        - 抓取失败的零件（不在 details 里）整行跳过：不动它已有的明细与手填计划时间；
+        - 只重写本次真正抓到的阶段：没抓到的阶段保留原有事项，不再整段删除
+          （门户某阶段取不到 stageId / 解析失败时，不会把该阶段的事项删掉）；
+        - 手填的 plan_date 先存进独立的手填表，再按「阶段+事项编号+序号」精确回填；
+          门户重排序号时按「阶段+事项编号」兜底，且只在唯一匹配时才用（同一个键下
+          只有一条手填记录、本次该键只对应一个新事项）；事项编号为空的事项不参与兜底；
+        - 未确认的阶段（页面正常但没能确认有没有事项）不动原有事项：既不新增也不清空；
+        - 任何一步出错都整体回滚：数据库保持写入前的样子，并抛 StoreWriteError（中文原因）。
+        """
+        now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+        proc_n = item_n = 0
+        cur = self.conn.cursor()
+        cur.execute("SAVEPOINT srm_sync")
+        try:
+            before_change_snapshot = changes_mod.snapshot(cur)
+            for r in rows:
+                # 抓取失败的零件不在 details 里：整行跳过，保留上次的零件名 / 阶段日期，
+                # 不能拿空对象覆盖（曾导致取消一次同步就把字段写成空串）
+                if r.process_id not in details:
+                    continue
+                d = details[r.process_id]
+                if d is None:
+                    raise ValueError(f"零件 {r.part_no or r.process_id} 的详情数据不完整")
+                # 先把库里现有的手填值备份到独立的手填表（该表不随同步删除）
+                cur.execute(
+                    "INSERT OR REPLACE INTO pqa_item_manual "
+                    "(process_id, stage, item_id, seq, plan_date) "
+                    "SELECT process_id, stage, item_id, seq, plan_date FROM pqa_item "
+                    "WHERE process_id=? AND IFNULL(plan_date,'')<>''", (r.process_id,))
+                cur.execute("""
+                    INSERT INTO pqa_process (
+                        process_id, project, type, part_no, part_desc, rev_level, orgaloc, supplier,
+                        vrf, tooling_launch, supplier_fpdr, is_validation,
+                        soco, svrf, desv, prov, sisv, pqag, sl,
+                        pqa_process_no, part_name, has_electronics, segment_code, complexity,
+                        soco_date, svrf_date, desv_date, prov_date, sisv_date, pqag_date, sl_date,
+                        soco_id, svrf_id, desv_id, prov_id, sisv_id, pqag_id, sl_id, fetched_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(process_id) DO UPDATE SET
+                        project=excluded.project, type=excluded.type, part_no=excluded.part_no,
+                        part_desc=excluded.part_desc, rev_level=excluded.rev_level,
+                        orgaloc=excluded.orgaloc, supplier=excluded.supplier,
+                        vrf=excluded.vrf, tooling_launch=excluded.tooling_launch,
+                        supplier_fpdr=excluded.supplier_fpdr, is_validation=excluded.is_validation,
+                        soco=excluded.soco, svrf=excluded.svrf, desv=excluded.desv,
+                        prov=excluded.prov, sisv=excluded.sisv, pqag=excluded.pqag, sl=excluded.sl,
+                        pqa_process_no=excluded.pqa_process_no, part_name=excluded.part_name,
+                        has_electronics=excluded.has_electronics, segment_code=excluded.segment_code,
+                        complexity=excluded.complexity,
+                        soco_date=excluded.soco_date, svrf_date=excluded.svrf_date,
+                        desv_date=excluded.desv_date, prov_date=excluded.prov_date,
+                        sisv_date=excluded.sisv_date, pqag_date=excluded.pqag_date, sl_date=excluded.sl_date,
+                        soco_id=excluded.soco_id, svrf_id=excluded.svrf_id, desv_id=excluded.desv_id,
+                        prov_id=excluded.prov_id, sisv_id=excluded.sisv_id, pqag_id=excluded.pqag_id,
+                        sl_id=excluded.sl_id, fetched_at=excluded.fetched_at
+                """, (
+                    r.process_id, r.project, r.type, r.part_no, r.part_desc, r.rev_level,
+                    r.orgaloc, r.supplier, r.vrf, r.tooling_launch, r.supplier_fpdr, r.is_validation,
+                    r.soco, r.svrf, r.desv, r.prov, r.sisv, r.pqag, r.sl,
+                    d.pqa_process_no, d.part_name, d.has_electronics, d.segment_code, d.complexity,
+                    d.stage_dates.get("SoCo", ""), d.stage_dates.get("SVRF", ""),
+                    d.stage_dates.get("DESV", ""), d.stage_dates.get("PROV", ""),
+                    d.stage_dates.get("SISV", ""), d.stage_dates.get("PQAG", ""),
+                    d.stage_dates.get("SL", ""),
+                    r.stage_ids.get("SoCo", ""), r.stage_ids.get("SVRF", ""), r.stage_ids.get("DESV", ""),
+                    r.stage_ids.get("PROV", ""), r.stage_ids.get("SISV", ""), r.stage_ids.get("PQAG", ""),
+                    r.stage_ids.get("SL", ""), now,
+                ))
+                proc_n += 1
+                stages = items.get(r.process_id) or {}
+                if not stages:
+                    # 本次没有抓到任何阶段（数据没变的零件）：不动它的明细，保留原有事项
+                    continue
+                # 手填值索引：精确（阶段+事项编号+序号）优先。
+                # 兜底只在「唯一匹配」时才用：同一个（阶段+事项编号）下只有一条手填记录、
+                # 且本次该键只对应一个新事项，才认为是门户重排了序号；否则宁可留空，
+                # 也不把值串到别的事项上（事项编号为空的事项一律不参与兜底）。
+                manual: dict[tuple, str] = {}
+                loose_groups: dict[tuple, list[str]] = {}
+                for row in cur.execute(
+                        "SELECT stage, item_id, seq, plan_date FROM pqa_item_manual "
+                        "WHERE process_id=?", (r.process_id,)).fetchall():
+                    manual[(row["stage"], row["item_id"], row["seq"])] = row["plan_date"]
+                    if row["item_id"]:
+                        loose_groups.setdefault((row["stage"], row["item_id"]), []).append(
+                            row["plan_date"])
+                loose = {k: v[0] for k, v in loose_groups.items() if len(v) == 1}
+                # 本次每个（阶段+事项编号）出现几次：超过一次就不能靠兜底猜
+                appear: dict[tuple, int] = {}
+                for stage, its in stages.items():
+                    if not isinstance(its, (list, tuple)):
+                        continue
+                    for it in its:
+                        if getattr(it, "item_id", ""):
+                            key = (stage, it.item_id)
+                            appear[key] = appear.get(key, 0) + 1
+                # 只重写本次真正抓到、且已确认的阶段；未确认的阶段（页面正常但没能确认
+                # 有没有事项）与没抓到的阶段一样保留原有事项（不再整段删除）
+                for stage, its in stages.items():
+                    if getattr(its, "confirmed", True) is False:
+                        continue
+                    cur.execute("DELETE FROM pqa_item WHERE process_id=? AND stage=?",
+                                (r.process_id, stage))
+                for stage, its in stages.items():
+                    if not isinstance(its, (list, tuple)):
+                        raise ValueError(
+                            f"零件 {r.part_no or r.process_id} 的 {stage} 阶段数据格式不正确")
+                    if getattr(its, "confirmed", True) is False:
+                        continue
+                    for it in its:
+                        plan = manual.get((stage, it.item_id, it.seq))
+                        if plan is None and it.item_id:
+                            key = (stage, it.item_id)
+                            if key in loose and appear.get(key, 0) == 1:
+                                plan = loose[key]
+                        cur.execute("""INSERT OR REPLACE INTO pqa_item
+                            (item_id, process_id, stage, seq, name, performed_at, status, action_date,
+                             deadline, plan_date, url, fetched_at)
+                            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                    (it.item_id, r.process_id, stage, it.seq, it.name,
+                                     it.performed_at, it.status, it.action_date, it.deadline,
+                                     plan or "", getattr(it, "url", "") or "", now))
+                        item_n += 1
+            cur.execute("INSERT INTO meta(key,value) VALUES('last_fetch',?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (now,))
+            # 与主数据同一事务：旧库首次只建基线；后续无实际差异不新增批次。
+            after_change_snapshot = changes_mod.snapshot(cur)
+            changes_mod.record_save(cur, before_change_snapshot, after_change_snapshot, now)
+            cur.execute("RELEASE SAVEPOINT srm_sync")
+            self.conn.commit()
+        except Exception as exc:                   # noqa: BLE001  整体回滚，不留半截数据
+            try:
+                cur.execute("ROLLBACK TO SAVEPOINT srm_sync")
+                cur.execute("RELEASE SAVEPOINT srm_sync")
+            except sqlite3.Error:
+                pass
+            try:
+                self.conn.rollback()
+            except sqlite3.Error:
+                pass
+            raise StoreWriteError(
+                f"门户数据保存失败，已整体取消本次写入（{_reason(exc)}）") from exc
+        return proc_n, item_n
+
+    # ---- 读取 ----
+    def signatures(self) -> dict[str, tuple]:
+        """上次抓到的指纹表，用于增量同步：指纹一致就跳过明细抓取。"""
+        out: dict[str, tuple] = {}
+        for row in self.conn.execute("SELECT * FROM pqa_process"):
+            # 键名要与 client.signature() 里的 stage_ids 完全一致（SoCo / SVRF / DESV / ...）
+            ids = tuple(sorted((name, row[col + "_id"] or "") for col, name in (
+                ("soco", "SoCo"), ("svrf", "SVRF"), ("desv", "DESV"), ("prov", "PROV"),
+                ("sisv", "SISV"), ("pqag", "PQAG"), ("sl", "SL"))))
+            out[row["process_id"]] = (
+                row["project"], row["type"], row["part_no"], row["rev_level"], row["vrf"],
+                row["tooling_launch"], row["supplier_fpdr"], row["is_validation"],
+                row["soco"], row["svrf"], row["desv"], row["prov"], row["sisv"],
+                row["pqag"], row["sl"], ids)
+        return out
+
+    def processes(self) -> list[sqlite3.Row]:
+        return self.conn.execute("SELECT * FROM pqa_process ORDER BY project, part_no").fetchall()
+
+    def processes_without_item_url(self) -> set[str]:
+        """明细里还没有门户地址的零件（老版本同步的数据要补抓一次）。"""
+        rows = self.conn.execute(
+            "SELECT DISTINCT process_id FROM pqa_item WHERE IFNULL(url,'')=''")
+        return {r["process_id"] for r in rows}
+
+    def stage_ids(self, process_id: str) -> dict[str, str]:
+        """该零件各阶段的 stageId（门户阶段页地址要用）。"""
+        row = self.conn.execute(
+            "SELECT soco_id, svrf_id, desv_id, prov_id, sisv_id, pqag_id, sl_id "
+            "FROM pqa_process WHERE process_id=?", (process_id,)).fetchone()
+        if not row:
+            return {}
+        return {k: (row[k] or "") for k in
+                ("soco_id", "svrf_id", "desv_id", "prov_id", "sisv_id", "pqag_id", "sl_id")}
+
+    def items(self, process_id: str | None = None) -> list[sqlite3.Row]:
+        if process_id:
+            return self.conn.execute("SELECT * FROM pqa_item WHERE process_id=? ORDER BY stage, CAST(seq AS INTEGER)",
+                                     (process_id,)).fetchall()
+        return self.conn.execute("SELECT * FROM pqa_item ORDER BY process_id, stage, CAST(seq AS INTEGER)").fetchall()
+
+    def set_plan_date(self, process_id: str, stage: str, item_id: str, seq: str, value: str):
+        """手动设置某事项的计划完成时间；传空字符串表示恢复自动计算。
+
+        手填值同时写进独立的手填表（pqa_item_manual）：同步重写事项时永远以它为准，
+        不会被自动计算值覆盖，也不会因为一次抓取失败而丢失。
+        """
+        value = value or ""
+        self.conn.execute(
+            "UPDATE pqa_item SET plan_date=? WHERE process_id=? AND stage=? AND item_id=? AND seq=?",
+            (value, process_id, stage, item_id, seq))
+        if value:
+            self.conn.execute(
+                "INSERT INTO pqa_item_manual (process_id, stage, item_id, seq, plan_date) "
+                "VALUES (?,?,?,?,?) ON CONFLICT(process_id, stage, item_id, seq) "
+                "DO UPDATE SET plan_date=excluded.plan_date",
+                (process_id, stage, item_id, seq, value))
+        else:
+            self.conn.execute(
+                "DELETE FROM pqa_item_manual WHERE process_id=? AND stage=? AND item_id=? AND seq=?",
+                (process_id, stage, item_id, seq))
+        self.conn.commit()
+
+    def stats(self) -> dict:
+        p = self.conn.execute("SELECT COUNT(*) c FROM pqa_process").fetchone()["c"]
+        i = self.conn.execute("SELECT COUNT(*) c FROM pqa_item").fetchone()["c"]
+        return {"processes": p, "items": i, "last_fetch": self.get_meta("last_fetch", "从未")}
+
+    # ---- 门户变更中心（只读查询；导出不会修改门户或主数据） ----
+    def change_batches(self, limit: int = 100) -> list[dict]:
+        """最近的实际变更同步批次，最新在前；首次基线不在列表中。"""
+        return changes_mod.batches(self.conn, limit)
+
+    def changes(self, batch_id: int | None = None, change_type: str = "",
+                stage: str = "", part_no: str = "") -> list[dict]:
+        """查询批次内或全部变更，可按类型、阶段、零件号筛选。"""
+        return changes_mod.events(self.conn, batch_id, change_type, stage, part_no)
+
+    # 更明确的别名，便于外部集成方按“事件”理解返回结构。
+    change_events = changes
+
+    def change_trends(self, reference_date=None, weeks: int = 4) -> dict:
+        """近四周门户新增/完成/逾期趋势，不读取或计算 CPK。"""
+        return changes_mod.trends(self.conn, reference_date, weeks)
+
+    def export_change_batch(self, batch_id: int, path: str) -> int:
+        """导出指定批次 Excel，返回清单行数。"""
+        return changes_mod.export_batch(self.conn, batch_id, path)
+
+    def export_week_changes(self, path: str, reference_date=None) -> int:
+        """导出参考日期所在自然周（周一至周日）的 Excel 变更清单。"""
+        return changes_mod.export_week(self.conn, path, reference_date)
+
+    # ---- 清理：门户里已删除的零件 ----
+    def _snapshot_process(self, process_id: str) -> dict:
+        """一个流程的完整快照（零件行 + 事项 + 手填计划时间），用于进回收站与恢复。"""
+        proc = self.conn.execute("SELECT * FROM pqa_process WHERE process_id=?",
+                                 (process_id,)).fetchone()
+        items = self.conn.execute("SELECT * FROM pqa_item WHERE process_id=?",
+                                  (process_id,)).fetchall()
+        manual = self.conn.execute("SELECT * FROM pqa_item_manual WHERE process_id=?",
+                                   (process_id,)).fetchall()
+        return {
+            "process": {k: proc[k] for k in proc.keys()} if proc else {},
+            "items": [{k: r[k] for k in r.keys()} for r in items],
+            "manual": [{k: r[k] for k in r.keys()} for r in manual],
+        }
+
+    def prune_missing(self, keep_ids, root=None) -> dict:
+        """把本机库里已不在门户总表里的流程移出（先进回收站，可恢复）。
+
+        只有在「总表完整抓取成功、且本次没有任何零件失败」的前提下才允许调用：
+        抓取失败、取消、总表被截断时调用它会误删，调用方负责判断。
+
+        返回 {"removed": 移出的流程数, "recoverable": 进了回收站的流程数}。
+        任何一步失败都整体回滚：库里保持原样，已经放进回收站的条目会被撤回。
+        """
+        keep = {str(x) for x in (keep_ids or [])}
+        rows = self.conn.execute(
+            "SELECT process_id, part_no, project FROM pqa_process").fetchall()
+        gone = [r for r in rows if str(r["process_id"]) not in keep]
+        if not gone:
+            return {"removed": 0, "recoverable": 0}
+        metas: list[dict] = []
+        cur = self.conn.cursor()
+        cur.execute("SAVEPOINT srm_prune")
+        try:
+            for r in gone:
+                pid = r["process_id"]
+                data = self._snapshot_process(pid)
+                if root is not None:
+                    title = f"{r['part_no'] or pid}　{r['project'] or ''}".strip()
+                    metas.append(trash.put(root, TRASH_KIND, title, data, by="门户同步"))
+                cur.execute("DELETE FROM pqa_item WHERE process_id=?", (pid,))
+                cur.execute("DELETE FROM pqa_item_manual WHERE process_id=?", (pid,))
+                cur.execute("DELETE FROM pqa_process WHERE process_id=?", (pid,))
+            cur.execute("RELEASE SAVEPOINT srm_prune")
+            self.conn.commit()
+        except Exception as exc:                   # noqa: BLE001  整体回滚，不留半截数据
+            try:
+                cur.execute("ROLLBACK TO SAVEPOINT srm_prune")
+                cur.execute("RELEASE SAVEPOINT srm_prune")
+            except sqlite3.Error:
+                pass
+            try:
+                self.conn.rollback()
+            except sqlite3.Error:
+                pass
+            for m in metas:
+                try:
+                    trash.rollback(root, m)
+                except Exception:                  # noqa: BLE001  撤回失败不影响主数据
+                    pass
+            raise StoreWriteError(
+                f"门户已删除零件的清理未完成，已全部保留（{_reason(exc)}）") from exc
+        return {"removed": len(gone), "recoverable": len(metas)}
+
+    def restore_process(self, data: dict) -> None:
+        """从回收站把一个流程放回本机库。"""
+        proc = dict((data or {}).get("process") or {})
+        pid = proc.get("process_id")
+        if not pid:
+            raise ValueError("回收站条目内容不完整，无法恢复")
+        if self.conn.execute("SELECT 1 FROM pqa_process WHERE process_id=?",
+                             (pid,)).fetchone():
+            raise ValueError("该零件已重新同步回本机库，无需恢复")
+        cols = [r["name"] for r in self.conn.execute("PRAGMA table_info(pqa_process)")]
+        use = [c for c in cols if c in proc]
+        cur = self.conn.cursor()
+        cur.execute("SAVEPOINT srm_restore")
+        try:
+            cur.execute(
+                f"INSERT INTO pqa_process ({','.join(use)}) "
+                f"VALUES ({','.join('?' * len(use))})", [proc[c] for c in use])
+            icols = [r["name"] for r in self.conn.execute("PRAGMA table_info(pqa_item)")]
+            for it in (data or {}).get("items") or []:
+                row = dict(it)
+                use_i = [c for c in icols if c in row]
+                cur.execute(
+                    f"INSERT OR REPLACE INTO pqa_item ({','.join(use_i)}) "
+                    f"VALUES ({','.join('?' * len(use_i))})", [row[c] for c in use_i])
+            mcols = [r["name"] for r in self.conn.execute("PRAGMA table_info(pqa_item_manual)")]
+            for m in (data or {}).get("manual") or []:
+                row = dict(m)
+                use_m = [c for c in mcols if c in row]
+                cur.execute(
+                    f"INSERT OR REPLACE INTO pqa_item_manual ({','.join(use_m)}) "
+                    f"VALUES ({','.join('?' * len(use_m))})", [row[c] for c in use_m])
+            cur.execute("RELEASE SAVEPOINT srm_restore")
+            self.conn.commit()
+        except Exception as exc:                   # noqa: BLE001
+            try:
+                cur.execute("ROLLBACK TO SAVEPOINT srm_restore")
+                cur.execute("RELEASE SAVEPOINT srm_restore")
+            except sqlite3.Error:
+                pass
+            try:
+                self.conn.rollback()
+            except sqlite3.Error:
+                pass
+            raise StoreWriteError(f"零件恢复未完成（{_reason(exc)}）") from exc
+
+
+def _restore_srm_process(root, data, files):
+    """回收站里「门户零件」的恢复方法。"""
+    store = Store(str(Path(root) / SRM_DB_NAME))
+    try:
+        store.restore_process(data)
+    finally:
+        store.close()
+
+
+trash.register(TRASH_KIND, _restore_srm_process)
+
+
+LEAD_DAYS = 18          # 计划完成时间 = 截止日往前 18 天（15~20 天区间的中位）
+LEAD_MIN, LEAD_MAX = 15, 20
+
+
+def parse_date(text: str) -> date | None:
+    """严格解析日期：必须写全「年-月-日」（2026-12-01 / 2026/12/1 / 20261201）。
+
+    缺日（2026-12）与缺年（12/01）一律判为非法并返回 None —— 猜出来的日期会让
+    计划完成时间、倒计时与逾期判定全部跟着错。
+    """
+    if not text:
+        return None
+    txt = str(text).strip().replace("-", "/").replace(".", "/")
+    for fmt in ("%Y/%m/%d", "%Y%m%d"):
+        try:
+            return datetime.strptime(txt, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def auto_plan_date(deadline: str, today: date | None = None) -> str:
+    """按截止日倒推计划完成时间。已进入窗口或已过期时，取今天（过期取截止日）。"""
+    d = parse_date(deadline)
+    if d is None:
+        return ""
+    t = today or date.today()
+    plan = d - timedelta(days=LEAD_DAYS)
+    if plan < t:
+        plan = t if d >= t else d
+    return plan.isoformat()
+
+
+def plan_of(item, today: date | None = None) -> tuple[str, bool]:
+    """返回 (计划完成时间, 是否手动)。手动优先，没有则按截止日自动算。"""
+    manual = (item["plan_date"] or "").strip()
+    if manual:
+        return manual, True
+    return auto_plan_date(item["deadline"] or "", today), False

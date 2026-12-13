@@ -1,0 +1,231 @@
+"""检查更新与下载（O11 + GitHub 发行版）。
+
+两种更新源：
+1. GitHub Releases（推荐）——设置里填 `owner/repo`，从
+   https://api.github.com/repos/{repo}/releases/latest 读取 tag、说明和 zip 附件；
+2. 自定义清单——数据目录「更新源.txt」第一行写一个返回 JSON 的 https 地址：
+   {"version": "1.1.6", "url": "https://.../PMWorkbench_v1.1.6.zip",
+    "notes": "本次更新内容"}
+   「更新源.txt」第一行如果直接写 `owner/repo` 或 github 仓库地址，也按 GitHub 处理。
+
+软件不主动联网：只有用户点「检查更新」才会请求；下载只在用户点「下载并升级」后发生。
+版本从 v1.0.0 起采用语义化版本（主.次.修订）；同时兼容旧包的「日期+字母」写法。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+
+SOURCE_FILE = "更新源.txt"
+GITHUB_API = "https://api.github.com/repos/{repo}/releases/latest"
+USER_AGENT = "PMWorkbench-update-check"
+MAX_DOWNLOAD = 200 * 1024 * 1024          # 200MB 上限，防止被指向大文件拖死
+
+
+# ---------------------------------------------------------------- 版本
+
+def version_key(text: str) -> tuple[int, ...]:
+    """把 v1.2.3 / 1213k 之类转成可比较的整数元组。
+
+    语义化版本按「主.次.修订」拆成三元组；旧版「日期+字母」按 (日期, 字母序号)
+    两元组。两者只在各自规则内比较，更新源升级到语义化版本后自然统一。
+    """
+    raw = str(text or "").strip().lstrip("vV")
+    if not raw:
+        return (0,)
+    if "." in raw:
+        parts = re.findall(r"\d+", raw)
+        while len(parts) < 3:
+            parts.append("0")
+        return tuple(int(p) for p in parts[:3])
+    m = re.search(r"(\d+)\s*([a-zA-Z]?)", raw)
+    if not m:
+        return (0,)
+    letter = (m.group(2) or "").lower()
+    return (int(m.group(1)), ord(letter) if letter else 0)
+
+
+def is_newer(remote: str, current: str) -> bool:
+    return version_key(remote) > version_key(current)
+
+
+# ---------------------------------------------------------------- 更新源
+
+def source_url(root: Path) -> str:
+    """读「更新源.txt」里的第一行；没有配置时返回空串。"""
+    path = Path(root) / SOURCE_FILE
+    try:
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                return line
+    except OSError:
+        return ""
+    return ""
+
+
+def parse_repo(text: str) -> str:
+    """把 `owner/repo`、github 地址或 git 地址规范成 `owner/repo`；识别不了返回空串。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    m = re.search(r"github\.com[/:]+([\w.-]+)/([\w.-]+?)(?:\.git)?(?:[/#?].*)?$", raw, re.I)
+    if m:
+        return f"{m.group(1)}/{m.group(2)}"
+    m = re.fullmatch(r"([\w.-]+)/([\w.-]+)", raw)
+    if m and m.group(1).lower() not in ("http", "https"):
+        return f"{m.group(1)}/{m.group(2)}"
+    return ""
+
+
+def github_latest(repo: str, timeout: float = 10.0) -> dict:
+    """读 GitHub 最新 Release，返回统一结构；没有 Release 或仓库不存在时抛 ValueError。"""
+    repo = parse_repo(repo)
+    if not repo:
+        raise ValueError("GitHub 仓库格式应为 owner/repo")
+    req = urllib.request.Request(
+        GITHUB_API.format(repo=repo),
+        headers={"User-Agent": USER_AGENT,
+                 "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:   # noqa: S310 仅 https
+            data = json.loads(resp.read(512 * 1024).decode("utf-8-sig", "replace"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise ValueError(f"仓库 {repo} 不存在，或还没有发布 Release") from exc
+        raise ValueError(f"GitHub 返回 HTTP {exc.code}") from exc
+    except urllib.error.URLError as exc:
+        raise ValueError(f"连不上 GitHub：{exc.reason}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("GitHub 返回格式异常")
+    version = str(data.get("tag_name") or data.get("name") or "").strip()
+    version = version.lstrip("vV")
+    if not version:
+        raise ValueError("最新 Release 没有版本号（tag_name）")
+    assets = []
+    for a in data.get("assets") or []:
+        if not isinstance(a, dict):
+            continue
+        url = str(a.get("browser_download_url") or "")
+        name = str(a.get("name") or "")
+        if url and name.lower().endswith(".zip"):
+            assets.append({"name": name, "url": url,
+                           "size": int(a.get("size") or 0)})
+    return {"version": version, "notes": str(data.get("body") or "").strip(),
+            "page": str(data.get("html_url") or ""), "assets": assets,
+            "source": "github", "repo": repo}
+
+
+def pick_asset(info: dict) -> dict | None:
+    """优先挑名字里带当前版本号的 zip，否则取第一个 zip。"""
+    assets = info.get("assets") or []
+    if not assets:
+        return None
+    version = str(info.get("version") or "")
+    for a in assets:
+        if version and version in a["name"] and a["name"].lower().endswith(".zip"):
+            return a
+    for a in assets:
+        if a["name"].lower().endswith(".zip"):
+            return a
+    return None
+
+
+def fetch_manifest(url: str, timeout: float = 8.0) -> dict:
+    """读取自定义更新清单并做最小校验；URL 必须是 http(s)。"""
+    if not re.match(r"^https?://", url or "", re.I):
+        raise ValueError("更新源地址必须是 http:// 或 https:// 开头")
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:   # noqa: S310 仅 http(s)
+            raw = resp.read(256 * 1024).decode("utf-8-sig", errors="replace")
+    except urllib.error.URLError as exc:
+        raise ValueError(f"连不上更新源：{exc.reason}") from exc
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"更新源返回的不是有效 JSON：{exc}") from exc
+    if not isinstance(data, dict) or not str(data.get("version", "")).strip():
+        raise ValueError("更新源 JSON 缺少 version 字段")
+    data.setdefault("assets", [])
+    data.setdefault("source", "manifest")
+    return data
+
+
+# ---------------------------------------------------------------- 下载
+
+def check(root: Path, repo_or_url: str) -> dict:
+    """统一入口：github 仓库 → Release；http(s) 地址 → 自定义清单。"""
+    raw = str(repo_or_url or "").strip()
+    repo = parse_repo(raw)
+    if repo:
+        return github_latest(repo)
+    if re.match(r"^https?://", raw, re.I):
+        return fetch_manifest(raw)
+    raise ValueError("更新源为空：请在设置里填写 GitHub 仓库（owner/repo），"
+                     "或在数据目录放「更新源.txt」")
+
+
+def download(url: str, dest: Path, timeout: float = 30.0,
+             progress=None, cancelled=None) -> Path:
+    """流式下载到 dest（.part 临时文件，完成后再改名）；返回最终路径。
+
+    progress(done, total, text) 用于界面进度；cancelled() 为 True 时尽快退出。
+    """
+    if not re.match(r"^https?://", url or "", re.I):
+        raise ValueError("下载地址必须是 http:// 或 https:// 开头")
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".part")
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:   # noqa: S310 仅 http(s)
+            total = int(resp.headers.get("Content-Length") or 0)
+            if total > MAX_DOWNLOAD:
+                raise ValueError(f"安装包过大（{total // 1024 // 1024}MB），已拒绝下载")
+            done = 0
+            with open(tmp, "wb") as f:
+                while True:
+                    if cancelled is not None and cancelled():
+                        raise InterruptedError("已取消下载")
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    done += len(chunk)
+                    if done > MAX_DOWNLOAD:
+                        raise ValueError("下载超过 200MB 上限，已中止")
+                    f.write(chunk)
+                    if progress is not None:
+                        progress(done, total, dest.name)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    tmp.replace(dest)
+    return dest
+
+
+def verify_package(path: Path) -> None:
+    """下载完后检查：是合法 zip，且根目录里能找到 main.py（防止把网页/错误页当安装包）。"""
+    try:
+        with zipfile.ZipFile(path) as zf:
+            names = zf.namelist()
+            bad = zf.testzip()
+    except zipfile.BadZipFile as exc:
+        raise ValueError("下载的文件不是有效的 zip 安装包") from exc
+    if bad:
+        raise ValueError(f"安装包损坏：{bad}")
+    if not any(n == "main.py" or n.endswith("/main.py") for n in names):
+        raise ValueError("安装包里没有 main.py，可能下错了文件")
+
+
+__all__ = ["SOURCE_FILE", "source_url", "parse_repo", "github_latest", "pick_asset",
+           "check", "fetch_manifest", "download", "verify_package",
+           "version_key", "is_newer"]
