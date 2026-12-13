@@ -38,6 +38,7 @@ DEFAULTS: dict[str, object] = {
     "reminder_noon": True,
     "reminder_evening": True,
     "update_repo": "NoahWorks/PMWorkbench",
+    "update_check_hours": 6,
     # 自动更新：启动后检查一次（6 小时内不重复），有新版本直接下载并升级
     "update_auto_check": True,
     "update_auto_install": True,

@@ -24,6 +24,8 @@ from pathlib import Path
 
 SOURCE_FILE = "更新源.txt"
 GITHUB_API = "https://api.github.com/repos/{repo}/releases/latest"
+# 更新固定从开发者仓库拉取；设置界面不提供修改入口，避免用户误填后从别处升级。
+DEFAULT_REPO = "NoahWorks/PMWorkbench"
 USER_AGENT = "PMWorkbench-update-check"
 MAX_DOWNLOAD = 200 * 1024 * 1024          # 200MB 上限，防止被指向大文件拖死
 
@@ -203,16 +205,17 @@ def fetch_manifest(url: str, timeout: float = 8.0) -> dict:
 
 # ---------------------------------------------------------------- 下载
 
-def check(root: Path, repo_or_url: str) -> dict:
-    """统一入口：github 仓库 → Release；http(s) 地址 → 自定义清单。"""
+def check(root: Path, repo_or_url: str = "") -> dict:
+    """统一入口：默认走开发者仓库 Release，其它来源只在开发调试时显式传入。"""
     raw = str(repo_or_url or "").strip()
+    if not raw:
+        raw = DEFAULT_REPO
     repo = parse_repo(raw)
     if repo:
         return github_latest(repo)
     if re.match(r"^https?://", raw, re.I):
         return fetch_manifest(raw)
-    raise ValueError("更新源为空：请在设置里填写 GitHub 仓库（owner/repo），"
-                     "或在数据目录放「更新源.txt」")
+    raise ValueError(f"更新源无效：{raw}")
 
 
 def download(url: str, dest: Path, timeout: float = 30.0,

@@ -433,40 +433,33 @@ class ShellWindow(FramelessWindow):
         self.pages["projects"].refresh()
 
     def _check_update(self, silent: bool = False, auto: bool = False):
-        """O11：按设置的 GitHub 仓库 / 更新源.txt 检查更新（后台线程，不卡界面）。
+        """从开发者仓库检查更新（后台线程，不卡界面）。
 
         silent=True 是启动自动检查：失败和新版本提示都走对话框，没新版本就不打扰；
         auto=True 会把「下载并升级」交给 UpdateDialog 倒计时自动执行。
         """
         from projects_core import updatecheck
-        source = str(self.settings.get("update_repo", "") or "").strip()
-        source = source or updatecheck.source_url(self.root)
-        if not source:
-            if silent:
-                return
-            Msg.info(self, "尚未配置更新源",
-                     "请任选一种方式：\n\n"
-                     "1）在「设置 → 关于」里填写 GitHub 仓库，如 owner/repo；\n"
-                     "2）在数据目录放一份「更新源.txt」，第一行写 owner/repo 或更新清单地址：\n"
-                     f"{self.root}\n\n"
-                     "GitHub 仓库发布 Release 时会自动读取 tag、说明和 zip 安装包。")
-            return
+        source = updatecheck.DEFAULT_REPO       # 固定开发者仓库，用户不可改
         self._checking = {"silent": silent, "auto": auto}
         self._update_worker = Worker(updatecheck.check, self.root, source)
         self._update_worker.done.connect(self._on_update_checked)
         self._update_worker.start()
 
     def auto_check_update(self):
-        """启动后调用：6 小时内只查一次；开关关掉或没配置就跳过。"""
+        """启动后与定时器调用：按设置的间隔静默检查一次。"""
         import datetime as _dt
         if not self.settings.get("update_auto_check", True):
             return
+        try:
+            hours = max(1, int(self.settings.get("update_check_hours", 6) or 6))
+        except (TypeError, ValueError):
+            hours = 6
         last = str(self.settings.get("update_last_check", "") or "")
         try:
             prev = _dt.datetime.fromisoformat(last)
         except ValueError:
             prev = None
-        if prev is not None and (_dt.datetime.now() - prev).total_seconds() < 6 * 3600:
+        if prev is not None and (_dt.datetime.now() - prev).total_seconds() < hours * 3600:
             return
         try:
             self.settings.set("update_last_check", _dt.datetime.now().isoformat(timespec="seconds"))

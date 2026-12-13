@@ -522,9 +522,14 @@ def main(argv: list[str] | None = None) -> int:
         import logging
         logging.getLogger("pmworkbench").warning("到期提醒启动失败：%s", exc)
 
-    # 自动更新：启动 8 秒后检查一次（6 小时内不重复），有新版本直接进入更新流程
+    # 自动更新：启动 8 秒后检查一次；之后每 30 分钟醒一次，由设置的间隔决定是否真去查
     try:
         QTimer.singleShot(8000, win.auto_check_update)
+        _upd_timer = QTimer(win)
+        _upd_timer.setInterval(30 * 60 * 1000)
+        _upd_timer.timeout.connect(win.auto_check_update)
+        _upd_timer.start()
+        holder["update_timer"] = _upd_timer
     except Exception as exc:      # noqa: BLE001  更新检查失败不影响使用
         import logging
         logging.getLogger("pmworkbench").warning("自动更新启动失败：%s", exc)

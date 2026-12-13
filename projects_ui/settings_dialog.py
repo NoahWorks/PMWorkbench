@@ -308,19 +308,27 @@ class SettingsDialog(QDialog):
             "某时段没有内容就不发。软件运行期间每 10 分钟检查一次；地址只存在数据目录的 "
             "settings.json，不会上传到别处。", faint=True))
 
-        self.update_repo = QLineEdit(str(self.settings.get("update_repo", "") or ""))
-        self.update_repo.setPlaceholderText("例如 yourname/PMWorkbench（GitHub 的 owner/repo）")
-        self.update_repo.setToolTip("填 GitHub 仓库，检查更新时读取该仓库最新的 Release。")
-        row_repo = QHBoxLayout()
-        row_repo.addWidget(QLabel("GitHub 更新仓库"))
-        row_repo.addWidget(self.update_repo, 1)
-        layout.addLayout(row_repo)
-        self.chk_auto_check = QCheckBox("启动时自动检查更新（6 小时内只查一次，没有新版不打扰）")
-        self.chk_auto_check.setChecked(bool(self.settings.get("update_auto_check", True)))
-        self.chk_auto_install = QCheckBox("发现新版后自动下载并升级（10 秒倒计时，期间可取消）")
+        # 更新源固定在开发者仓库（updatecheck.DEFAULT_REPO），界面上不给改，避免用户
+        # 误填其它地址后从别处拉包；用户只决定“是否自动更新”和“多久检查一次”。
+        self.chk_auto_install = QCheckBox("发现新版本后自动下载并安装（关闭则只提示，由你手动下载）")
         self.chk_auto_install.setChecked(bool(self.settings.get("update_auto_install", True)))
-        layout.addWidget(self.chk_auto_check)
         layout.addWidget(self.chk_auto_install)
+        row_int = QHBoxLayout()
+        row_int.addWidget(QLabel("检查更新间隔"))
+        self.cmb_check_hours = QComboBox()
+        for hours, label in ((3, "每 3 小时"), (6, "每 6 小时"), (12, "每 12 小时"),
+                             (24, "每天一次"), (72, "每 3 天"), (168, "每周一次")):
+            self.cmb_check_hours.addItem(label, hours)
+        current = int(self.settings.get("update_check_hours", 6) or 6)
+        idx = self.cmb_check_hours.findData(current)
+        self.cmb_check_hours.setCurrentIndex(idx if idx >= 0 else 1)
+        row_int.addWidget(self.cmb_check_hours)
+        row_int.addStretch()
+        layout.addLayout(row_int)
+        layout.addWidget(self._note(
+            "更新固定从开发者仓库检查，地址不对外开放；启动时会先检查一次，之后按上面的"
+            "间隔在后台静默检查。自动更新关闭时，发现新版本只弹窗提示，不会下载。",
+            faint=True))
         note = QLabel("模板位于数据目录的 <b>_模板</b> 文件夹，可直接替换为公司最新版本，软件升级时不会覆盖。")
         note.setWordWrap(True)
         note.setStyleSheet(f"font-size: 12px; color: {C['text_faint']};")
@@ -706,9 +714,9 @@ class SettingsDialog(QDialog):
         self.settings.set("reminder_morning", bool(self.chk_morning.isChecked()))
         self.settings.set("reminder_noon", bool(self.chk_noon.isChecked()))
         self.settings.set("reminder_evening", bool(self.chk_evening.isChecked()))
-        self.settings.set("update_repo", self.update_repo.text().strip())
-        self.settings.set("update_auto_check", bool(self.chk_auto_check.isChecked()))
+        self.settings.set("update_auto_check", True)
         self.settings.set("update_auto_install", bool(self.chk_auto_install.isChecked()))
+        self.settings.set("update_check_hours", int(self.cmb_check_hours.currentData() or 6))
 
     def _test_reminder(self):
         self._reminder_values()
