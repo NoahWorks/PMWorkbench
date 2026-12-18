@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import shutil
 import sqlite3
@@ -69,7 +70,7 @@ def _save_error_text(exc: BaseException) -> str:
     return explain_cn(exc)
 
 
-MS_COLUMNS = [("name", "节点 *"), ("date", "日期 *"), ("note", "备注"),
+MS_COLUMNS = [("name", "节点 *"), ("date", "日期"), ("note", "备注"),
               ("deliverables", "完成标准/交付物"), ("done", "已完成")]
 
 
@@ -179,6 +180,7 @@ class PartEditDialog(QDialog):
         lay.setSpacing(10)
 
         no = QLabel(part.part_no or "—")
+        no.setTextFormat(Qt.TextFormat.PlainText)
         no.setStyleSheet(f"font-size: 14px; font-weight: 600; color: {C['accent']};"
                          f"font-family: 'Consolas', 'Cascadia Mono', 'Menlo', monospace;")
         no.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -289,6 +291,9 @@ class NewProjectDialog(QDialog):
         # FOT 时间与下方节点表里的 FOT 行是同一个日期，两处联动（见 _sync_fot_*）
         add(col_b, "fot", "FOT 时间", "yyyy-MM-dd")
         self.fot_edit_text = self.edits.pop("fot")   # 不是独立字段，数据存在节点表的 FOT 行里
+        # 日期可清空：给清除按钮，不必全选删除；清空后保存为无日期（见 _read_milestones）
+        self.fot_edit_text.setClearButtonEnabled(True)
+        self.edits["mold_isr"].setClearButtonEnabled(True)
 
         status_row = QHBoxLayout()
         lab = QLabel("状态")
@@ -311,6 +316,7 @@ class NewProjectDialog(QDialog):
 
         # 校验提示紧贴表单下方：原来挂在底部按钮行，离输入框远，红边框配远端小字容易漏看
         self.error_label = QLabel("")
+        self.error_label.setTextFormat(Qt.TextFormat.PlainText)   # 含用户输入的零件号/日期
         self.error_label.setStyleSheet(f"color: {C['danger']}; font-size: 12px;")
         self.error_label.setVisible(False)
         layout.addWidget(self.error_label)
@@ -326,7 +332,7 @@ class NewProjectDialog(QDialog):
         layout.addWidget(self.parts_edit)
         ms_head = QHBoxLayout()
         ms_head.addWidget(self._hint("开发节点"))
-        ms_tip = QLabel("选填。日期格式 yyyy-MM-dd；勾选即为完成，不再倒计时")
+        ms_tip = QLabel("选填。日期格式 yyyy-MM-dd，可留空；勾选即为完成，不再倒计时")
         ms_tip.setStyleSheet(f"font-size: 12px; color: {C['text_faint']};")
         ms_head.addWidget(ms_tip)
         ms_head.addStretch()
@@ -493,12 +499,14 @@ class NewProjectDialog(QDialog):
         self.ms_table.insertRow(r)
         for c, v in enumerate((name, date_, note, deliv)):
             item = QTableWidgetItem(v)
-            item.setToolTip(v)
+            item.setToolTip(html.escape(v))   # 提示框也会解析富文本
             self.ms_table.setItem(r, c, item)
-        self.ms_table.setItem(r, 4, QTableWidgetItem(""))   # 勾选列用 cellWidget
+        done_item = QTableWidgetItem("")     # 勾选列用 cellWidget
+        self.ms_table.setItem(r, 4, done_item)
         check = QCheckBox()
         check.setChecked(done)
-        check.toggled.connect(lambda on, row=r: self.ms_table.item(row, 4).setText("1" if on else ""))
+        # 按单元格对象定位，不要捕获行号：删掉上面的行后行号变了，会写到别的行
+        check.toggled.connect(lambda on, it=done_item: it.setText("1" if on else ""))
         wrap = QWidget()
         lay = QHBoxLayout(wrap)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -536,8 +544,8 @@ class NewProjectDialog(QDialog):
     def _sync_fot_to_table(self, text: str):
         """FOT 时间输入框 → 节点表：有 FOT 行就改它的日期；没有就自动加一行。
 
-        清空时：没有备注的 FOT 行整行删掉（否则留下一行「有名没日期」的空行，保存时会报错）；
-        有备注的只清日期，由用户决定去留。
+        清空时：只有节点名、没有备注/交付物且未完成的 FOT 行整行删掉（等于没有 FOT）；
+        有其他内容的只清日期、保留整行，保存为无日期节点（见 _read_milestones）。
         """
         rows = self._fot_rows()
         text = text.strip()
@@ -545,7 +553,8 @@ class NewProjectDialog(QDialog):
         try:
             if not text:
                 for r in reversed(rows):
-                    if not self._cell_text(r, 2):
+                    if not self._cell_text(r, 2) and not self._cell_text(r, 3) \
+                            and not self._row_checked(r):
                         self.ms_table.removeRow(r)
                     else:
                         self._set_cell_text(r, 1, "")
@@ -574,22 +583,25 @@ class NewProjectDialog(QDialog):
         self.adjustSize()
 
     def _read_milestones(self) -> tuple[list[Milestone], str]:
-        """返回 (节点列表, 错误文案)。空行忽略；有名字但日期不合法 → 报错。"""
+        """返回 (节点列表, 错误文案)。空行忽略；日期可留空（清空即保存为无日期），
+        填了但不合法 → 报错；有内容却没节点名 → 报错（不能静默丢掉备注）。"""
         out, err = [], ""
         for r in range(self.ms_table.rowCount()):
             name = self.ms_table.item(r, 0).text().strip()
             date_ = self.ms_table.item(r, 1).text().strip()
             note = self.ms_table.item(r, 2).text().strip()
             deliv = self.ms_table.item(r, 3).text().strip() if self.ms_table.item(r, 3) else ""
-            done = self.ms_table.cellWidget(r, 4) is not None and \
-                self.ms_table.cellWidget(r, 4).findChild(QCheckBox).isChecked()
-            if not name and not date_:
+            done = self._row_checked(r)
+            if not name and not date_ and not note and not deliv and not done:
                 continue
-            d = pdate(date_)
-            if not name or not d:
-                err = f"开发节点第 {r + 1} 行：节点名称与日期（yyyy-MM-dd）均为必填"
+            if not name:
+                err = f"开发节点第 {r + 1} 行：请填写节点名称"
                 break
-            out.append(Milestone(name, d.isoformat(), note, done, deliv))
+            d = pdate(date_) if date_ else None
+            if date_ and not d:
+                err = f"开发节点第 {r + 1} 行：日期「{date_}」不合法，请按 yyyy-MM-dd 填写或留空"
+                break
+            out.append(Milestone(name, d.isoformat() if d else "", note, done, deliv))
         return out, err
 
     def _clear_name_error(self):
@@ -669,6 +681,7 @@ class MainWindow(QWidget):
         self._detail_stamp = None
         self._rebuilding = False          # 正在重建列表卡片：期间忽略 QListWidget 的选中信号
         self._file_hits: dict[int, list[str]] = {}     # 当前搜索词在各项目里命中的文件
+        self._save_warned: set[tuple[str, int]] = set()  # 已弹过保存失败提示的（类别, 项目 id）
 
         self._build_ui()
         self._refresh_list()
@@ -733,6 +746,7 @@ class MainWindow(QWidget):
         list_layout.setContentsMargins(0, 0, 0, 0)
         list_layout.setSpacing(6)
         self.list_title = QLabel("")
+        self.list_title.setTextFormat(Qt.TextFormat.PlainText)
         self.list_title.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {C['text_sub']}; padding-left: 10px;")
         list_layout.addWidget(self.list_title)
         self.project_list = QListWidget()
@@ -779,6 +793,7 @@ class MainWindow(QWidget):
 
         # ---------- 状态栏 ----------
         self.status_label = QLabel("")
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)   # 会拼节点名等用户字段
         self.status_label.setStyleSheet(f"color: {C['text_faint']}; font-size: 12px; padding: 4px 16px;")
         body_layout.addWidget(self.status_label)
 
@@ -898,23 +913,24 @@ class MainWindow(QWidget):
         if self.current is None and projects:
             self.project_list.setCurrentRow(0)
             self._select_project(projects[0])
-        self._sync_selection(projects, bool(query))
+        self._sync_selection(projects)
 
-    def _sync_selection(self, projects: list[Project], searching: bool):
-        """列表重建后处理选中状态，让搜索命中的文件马上能在文件树里看到。
+    def _sync_selection(self, projects: list[Project]):
+        """列表重建后处理选中状态，让详情与列表始终一致。
 
         - 当前项目还在列表里：保持选中；
-        - 有搜索词、但当前项目不在结果里：自动选中第一个结果；
-        - 其余情况（没有搜索词、也没有选中）：不改动。
+        - 当前项目不在结果里（搜索词/状态筛选把它过滤掉，或已被删除）：
+          自动选中第一个结果，详情不能还显示已过滤掉的项目；
+        - 结果为空：清空详情。
         """
         ids = [p.id for p in projects]
         if self.current is not None and self.current.id in ids:
             self.project_list.setCurrentRow(ids.index(self.current.id))
             self._select_project(self.current)
-        elif searching and projects:
+        elif projects:
             self.project_list.setCurrentRow(0)
             self._select_project(projects[0])
-        elif not projects:
+        else:
             # 结果为空：详情面板要清掉，否则标题写「项目（0）」右边还显示着上一个项目
             self.current = None
             self._flush_detail()            # 清掉之前先把还没落库的输入写掉
@@ -1183,6 +1199,35 @@ class MainWindow(QWidget):
         except RuntimeError:                 # 面板已随窗口销毁
             pass
 
+    def _save_failed(self, kind: str, project: Project, title: str, text: str,
+                     retry: bool = True):
+        """自动保存失败：待保存载荷留在详情面板里定时/切走时重试，这里只提示。
+
+        同一项目同一类输入只弹一次窗（重试失败不再刷屏），状态栏每次都更新；
+        保存成功后清除标记，下次失败会重新提示。指纹不更新，避免误判已保存。
+        """
+        self.status_label.setText(
+            f"{title}，内容已保留，将自动重试" if retry else title)
+        key = (kind, project.id)
+        if key not in self._save_warned:
+            self._save_warned.add(key)
+            suffix = "\n\n内容已保留，稍后会自动重试保存。" if retry else ""
+            Msg.warn(self, title, f"{text}{suffix}")
+
+    def _save_ok(self, kind: str, project: Project):
+        """自动保存成功：通知面板清掉待保存登记，并同步刷新指纹避免重建打断输入。
+
+        重试的是已切走的项目时不碰指纹：当前详情不是它，同步了反而会让
+        下次刷新误判「没变化」而不重建。
+        """
+        self.detail.mark_saved(kind, project.id)
+        self._save_warned.discard((kind, project.id))
+        if self.current is not None and self.current.id == project.id:
+            from projects_core.version import stamp_of
+            status = "" if self.status_filter.currentText() == ALL_STATUS else self.status_filter.currentText()
+            self._list_stamp = stamp_of(self.version, self.search_edit.text().strip(), status)
+            self._detail_stamp = stamp_of(self.version, project.id)
+
     def _save_fees(self, project: Project, values: list[str]):
         """模具费用比例自动保存；同步刷新指纹，避免重建详情打断输入。
 
@@ -1191,19 +1236,22 @@ class MainWindow(QWidget):
         """
         latest = self.db.get_project(project.id)
         if latest is None:
+            # 项目已不存在：无从重试，清掉待保存登记并提示一次，不能静默丢输入
+            self.detail.mark_saved("fee", project.id)
+            self._save_failed("fee", project, "费用比例保存失败",
+                              "该项目已不在项目库中，费用比例未能保存。", retry=False)
             return
         project.mold_fee_ratios = list(values)
         if list(latest.mold_fee_ratios) == list(values):
+            self.detail.mark_saved("fee", project.id)
+            self._save_warned.discard(("fee", project.id))
             return
         try:
             self.archiver.update_metadata(latest, mold_fee_ratios=values)
         except (ValueError, OSError, sqlite3.Error) as exc:
-            Msg.warn(self, "费用比例保存失败", explain_cn(exc))
+            self._save_failed("fee", project, "费用比例保存失败", explain_cn(exc))
             return
-        from projects_core.version import stamp_of
-        status = "" if self.status_filter.currentText() == ALL_STATUS else self.status_filter.currentText()
-        self._list_stamp = stamp_of(self.version, self.search_edit.text().strip(), status)
-        self._detail_stamp = stamp_of(self.version, project.id)
+        self._save_ok("fee", project)
 
     def dispose(self):
         """窗口关闭或重建前：把输入到一半、还没落库的内容立刻保存。"""
@@ -1220,17 +1268,17 @@ class MainWindow(QWidget):
         """
         latest = self.db.get_project(project.id)
         if latest is None:
+            self.detail.mark_saved("notes", project.id)
+            self._save_failed("notes", project, "备注保存失败",
+                              "该项目已不在项目库中，备注未能保存。", retry=False)
             return
         project.note_items = list(items)
         try:
             self.archiver.update_metadata(latest, note_items=list(items))
         except (ValueError, OSError, sqlite3.Error) as exc:
-            Msg.warn(self, "备注保存失败", explain_cn(exc))
+            self._save_failed("notes", project, "备注保存失败", explain_cn(exc))
             return
-        from projects_core.version import stamp_of
-        status = "" if self.status_filter.currentText() == ALL_STATUS else self.status_filter.currentText()
-        self._list_stamp = stamp_of(self.version, self.search_edit.text().strip(), status)
-        self._detail_stamp = stamp_of(self.version, project.id)
+        self._save_ok("notes", project)
 
     # ---------- 操作 ----------
 
@@ -1242,8 +1290,9 @@ class MainWindow(QWidget):
         if dlg.exec() != QDialog.DialogCode.Accepted or dlg.saved_project is None:
             return
         p = dlg.saved_project
-        self._refresh_list()               # 归档器已直接写入索引，不必再扫一遍磁盘
-        self._select_project(self.db.get_project(p.id))
+        # 清掉搜索/状态筛选再选中新项目：否则新项目可能被过滤掉，
+        # 或详情显示新项目、列表高亮却还停在旧项目上
+        self.select_project_by_id(p.id)
 
     def _create_project(self, f: dict, parts: list[Part], milestones: list[Milestone]) -> Project:
         """新建项目的保存动作：对话框里调用，失败时异常交给对话框显示。"""
@@ -1347,8 +1396,7 @@ class MainWindow(QWidget):
         if dlg.exec() != QDialog.DialogCode.Accepted or dlg.saved_project is None:
             return
         p = dlg.saved_project
-        self._refresh_list()
-        self._select_project(self.db.get_project(p.id))
+        self.select_project_by_id(p.id)    # 同新建：清筛选并选中新项目
 
     def edit_project(self, project: Project):
         self._flush_detail()                   # 保存会重建详情：先把未落库的输入写掉

@@ -169,9 +169,26 @@ class _Server(ThreadingHTTPServer):
             self._slots.release()
 
 
+# 基础安全响应头：页面只有内联脚本/样式，禁止其它来源加载与被嵌入框架。
+_CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+        "connect-src 'self'; img-src 'self' data:; object-src 'none'; "
+        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+
+
+def _safe_file(folder: Path, target: Path) -> bool:
+    """目标必须是共享目录内的普通文件，且本身不是符号链接（防指向目录外）。"""
+    try:
+        if target.is_symlink() or not target.is_file():
+            return False
+        return target.resolve().parent == Path(folder).resolve()
+    except OSError:
+        return False
+
+
 class _Handler(BaseHTTPRequestHandler):
     server_version = "PMWorkbench"
     protocol_version = "HTTP/1.1"
+    timeout = 60                      # 连接空闲超时，避免慢连接长期占着线程
 
     # ---------- 工具 ----------
     @property
@@ -182,10 +199,16 @@ class _Handler(BaseHTTPRequestHandler):
         pass                                  # 不往控制台刷访问日志
 
     def _token_ok(self) -> bool:
+        # 常量时间比较 + Cookie 精确解析（子串判断会被同名后缀/前缀伪造绕过）
         qs = parse_qs(urlparse(self.path).query)
-        if qs.get("t", [""])[0] == self.ctx.token:
+        supplied = qs.get("t", [""])[0]
+        if supplied and secrets.compare_digest(supplied.encode(), self.ctx.token.encode()):
             return True
-        return f"pmws_t={self.ctx.token}" in self.headers.get("Cookie", "")
+        for part in self.headers.get("Cookie", "").split(";"):
+            name, sep, value = part.strip().partition("=")
+            if sep and name == "pmws_t" and secrets.compare_digest(value.encode(), self.ctx.token.encode()):
+                return True
+        return False
 
     def _check(self, denied_page: bool = False) -> bool:
         """校验访问码。通过返回 True；未通过时已经回过响应，返回 False。
@@ -217,6 +240,8 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", _CSP)
+            self.send_header("X-Content-Type-Options", "nosniff")
             for k, v in (extra or {}).items():
                 self.send_header(k, v)
             self.end_headers()
@@ -237,7 +262,8 @@ class _Handler(BaseHTTPRequestHandler):
             return items
         for p in entries:
             try:
-                if not p.is_file() or p.name.endswith(".part"):
+                # 符号链接一律不列出：它可能指向共享目录外，下载时也会被拒绝
+                if p.is_symlink() or not p.is_file() or p.name.endswith(".part"):
                     continue
                 st = p.stat()
             except OSError:
@@ -262,7 +288,7 @@ class _Handler(BaseHTTPRequestHandler):
             if not self._check(denied_page=True):
                 return
             self._send(200, _PAGE.encode("utf-8"), "text/html; charset=utf-8",
-                       {"Set-Cookie": f"pmws_t={self.ctx.token}; Path=/; SameSite=Lax"})
+                       {"Set-Cookie": f"pmws_t={self.ctx.token}; Path=/; HttpOnly; SameSite=Lax"})
             return
 
         if not self._check():
@@ -275,7 +301,8 @@ class _Handler(BaseHTTPRequestHandler):
         if path.startswith("/download/"):
             name = Path(path[len("/download/"):]).name      # 去掉路径，防目录穿越
             target = self.ctx.outbox / name
-            if not target.is_file():
+            # 符号链接 / 解析后不在发件箱内的文件一律拒绝，防读到目录外文件
+            if not _safe_file(self.ctx.outbox, target):
                 self._json({"ok": False, "error": "文件不存在"}, 404)
                 return
             size = target.stat().st_size
@@ -284,6 +311,9 @@ class _Handler(BaseHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(size))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Security-Policy", _CSP)
+                self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Content-Disposition",
                                  f"attachment; filename*=UTF-8''{quote(name)}")
                 self.end_headers()
@@ -335,10 +365,21 @@ class _Handler(BaseHTTPRequestHandler):
         # 先写临时文件，收齐了再改名：中途断开时残缺内容不会变成正式文件，
         # 界面上也就不会提示「新收到」。临时名必须每次都不同：并发上传同名文件时
         # 如果共用 "<目标>.part"，两次写入会交错，最终得到一个内容损坏的文件。
+        # 收件箱本身若被换成符号链接，上传会落到共享目录外，直接拒绝
+        try:
+            inbox_ok = (not self.ctx.inbox.is_symlink()
+                        and self.ctx.inbox.resolve().parent == self.ctx.base.resolve())
+        except OSError:
+            inbox_ok = False
+        if not inbox_ok:
+            self.ctx.add_failure(name, "收件箱目录异常")
+            self._json({"ok": False, "error": "收件箱目录异常"}, 500)
+            return
         remain = length
         tmp = self.ctx.inbox / f".upload-{uuid.uuid4().hex}.part"
         try:
-            with tmp.open("wb") as f:
+            # O_EXCL 创建临时文件：同名预置符号链接时不会跟随写到目录外
+            with os.fdopen(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY), "wb") as f:
                 while remain > 0:
                     chunk = self.rfile.read(min(CHUNK, remain))
                     if not chunk:
@@ -464,26 +505,47 @@ class LanShare:
             ips = [lan_addresses()[0], "127.0.0.1"]
         else:
             ips = [str(x).strip() for x in bind_ips if str(x).strip()]
-        self.binds = list(dict.fromkeys(ips))
-        self.ip = next((x for x in self.binds if not x.startswith("127.")), self.binds[0])
-        self.port = _free_port(self.binds)
-        self._httpd = []
-        self._thread = []
-        for ip in self.binds:
-            srv = _Server((ip, self.port), _Handler, self)
-            self._httpd.append(srv)
-            t = threading.Thread(target=srv.serve_forever,
-                                 kwargs={"poll_interval": 0.2}, daemon=True)
-            self._thread.append(t)
-        for t in self._thread:
-            t.start()
+        binds = list(dict.fromkeys(ips))
+        if not binds:
+            raise ValueError("至少指定一个监听地址")
+        # 先在局部变量里建齐全部服务器，任一步失败都回滚已建的，
+        # 避免 running 状态与实际监听不一致、端口被半启动的服务占着。
+        servers: list[_Server] = []
+        threads: list[threading.Thread] = []
+        started: list[_Server] = []
+        try:
+            port = _free_port(binds)
+            for ip in binds:
+                srv = _Server((ip, port), _Handler, self)
+                servers.append(srv)
+                threads.append(threading.Thread(
+                    target=srv.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True))
+            for srv, t in zip(servers, threads):
+                t.start()
+                started.append(srv)
+        except BaseException:
+            for srv in servers:
+                try:
+                    if srv in started:
+                        srv.shutdown()        # 未启动 serve_forever 的不能 shutdown，会死等
+                    srv.server_close()
+                except OSError:
+                    pass
+            self._httpd, self._thread = [], []
+            self.binds, self.ip, self.port = [], "", 0
+            raise
+        self.binds = binds
+        self.ip = next((x for x in binds if not x.startswith("127.")), binds[0])
+        self.port = port
+        self._httpd, self._thread = servers, threads
         return self.url()
 
     def _clean_partials(self) -> None:
         """清掉上次没传完留下的 .part 临时文件（不完整的内容不应当成文件）。"""
         try:
             for p in self.inbox.iterdir():
-                if p.is_file() and p.name.endswith(".part"):
+                # unlink 只删链接本身、不跟随，符号链接形式的 .part 也一并清掉
+                if (p.is_symlink() or p.is_file()) and p.name.endswith(".part"):
                     p.unlink(missing_ok=True)
         except OSError:
             pass
@@ -523,8 +585,8 @@ class LanShare:
             return items
         for p in entries:
             try:
-                if not p.is_file() or p.name.endswith(".part"):
-                    continue
+                if p.is_symlink() or not p.is_file() or p.name.endswith(".part"):
+                    continue                  # 符号链接不列出，防指向共享目录外
                 st = p.stat()
             except OSError:
                 continue
@@ -545,12 +607,15 @@ class LanShare:
         所以手机上不会出现半个文件。
         """
         self.outbox.mkdir(parents=True, exist_ok=True)
+        if self.outbox.is_symlink():
+            raise OSError("发件箱目录异常（符号链接）")
         files = [Path(s) for s in srcs]
         sizes: list[int] = []
         total = 0
         for src in files:
             try:
-                n = src.stat().st_size if src.is_file() else 0
+                # 符号链接源文件不发送，避免把链接指向的目录外内容带进共享区
+                n = src.stat().st_size if src.is_file() and not src.is_symlink() else 0
             except OSError:
                 n = 0
             sizes.append(n)
@@ -561,18 +626,21 @@ class LanShare:
             if cancelled is not None and cancelled():
                 return out
             try:
-                if not src.is_file():
+                if src.is_symlink() or not src.is_file():
                     continue
             except OSError:
                 continue
             dest = self.outbox / src.name
             counter = 1
-            while dest.exists():
+            # 断链的符号链接 exists() 为 False，也要算占用，否则 replace 会顶掉它
+            while dest.exists() or dest.is_symlink():
                 dest = self.outbox / f"{src.stem} ({counter}){src.suffix}"
                 counter += 1
-            tmp = dest.with_name(dest.name + ".part")
+            tmp = self.outbox / f".send-{uuid.uuid4().hex}.part"
             try:
-                with src.open("rb") as fsrc, tmp.open("wb") as fdst:
+                # O_EXCL 建临时文件，预置同名符号链接时不跟随写到目录外
+                with src.open("rb") as fsrc, \
+                        os.fdopen(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY), "wb") as fdst:
                     while True:
                         if cancelled is not None and cancelled():
                             raise _SendCancelled
@@ -660,6 +728,7 @@ const bar=document.getElementById('bar'),fill=bar.querySelector('i');
 const state=document.getElementById('state'),list=document.getElementById('list');
 
 function human(n){return n>1048576?(n/1048576).toFixed(1)+' MB':n>1024?(n/1024).toFixed(0)+' KB':n+' B'}
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 
 btn.onclick=()=>pick.click();
 pick.onchange=()=>{ if(pick.files.length) upload([...pick.files]); pick.value=''; };
@@ -709,9 +778,9 @@ function upload(files){
 function load(){
   fetch('/api/list').then(r=>r.json()).then(d=>{
     if(!d.ok||!d.files.length){ list.innerHTML='<li class="empty">暂无文件</li>'; return; }
-    list.innerHTML=d.files.map(f=>`<li><div class="name">${f.name}</div>
-      <div class="meta">${human(f.size)} · ${f.mtime}</div>
-      <a class="dl" href="${f.url}">下载</a></li>`).join('');
+    list.innerHTML=d.files.map(f=>`<li><div class="name">${esc(f.name)}</div>
+      <div class="meta">${human(f.size)} · ${esc(f.mtime)}</div>
+      <a class="dl" href="${esc(f.url)}">下载</a></li>`).join('');
   }).catch(()=>{});
 }
 load(); setInterval(load,3000);

@@ -166,12 +166,24 @@ class HealthDialog(QDialog):
                     cell.setForeground(QBrush(QColor(C["success"] if info.ok else C["danger"])))
                 self.backup_table.setItem(row, col, cell)
         table_empty_hint(self.backup_table, "没有自动备份快照")
+        # 默认选中第一条备份（及检查结果第一组），恢复演练按钮随之可用；
+        # 没有备份时清空选中，按钮保持禁用
+        if report.backups:
+            self.backup_table.selectRow(0)
+        else:
+            self.backup_table.clearSelection()
+            self.backup_table.setCurrentCell(-1, -1)
+        if self.tree.topLevelItemCount():
+            self.tree.setCurrentItem(self.tree.topLevelItem(0))
         self._selection_changed()
 
     def _selected_backup(self) -> health.BackupInfo | None:
         if self.report is None:
             return None
-        row = self.backup_table.currentRow()
+        # 以实际选中行为准：currentRow 在取消选中后仍停在旧行
+        model = self.backup_table.selectionModel()
+        rows = model.selectedRows() if model else []
+        row = rows[0].row() if rows else -1
         return self.report.backups[row] if 0 <= row < len(self.report.backups) else None
 
     def _selection_changed(self) -> None:

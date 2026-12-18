@@ -105,6 +105,7 @@ class ShellWindow(FramelessWindow):
         self.archiver = ReportArchiver(db, Archiver(db, self.root), self.root)
         self.soffice: str | None = None
         self._office_threads: list = []
+        self._update_checking = False   # 检查更新防重入：同时只跑一个
         self._office_probes: list = []
         self._nav_collapsed = False
         self._nav_auto = False        # 当前折叠是否由窗口变窄自动触发
@@ -233,6 +234,11 @@ class ShellWindow(FramelessWindow):
         # 门户同步完成后，项目库详情里的门户进度要跟着更新
         srm.synced.connect(self._refresh_projects_page)
 
+        self._build_menu()
+        self.switch_to("srm")       # 门户隐藏时 switch_to 会自动改到时间线页
+        self._restore_window_state()   # 恢复上次的窗口大小与所在页面（会覆盖上面的默认页）
+        self.resolve_office()       # 后台找 LibreOffice，不拖慢启动
+
     # 槽一律用绑定方法：lambda 没有接收者，跨线程信号会在工作线程里直接改界面。
     def _on_project_deleted(self, _pid) -> None:
         self._data_changed_elsewhere()
@@ -244,11 +250,6 @@ class ShellWindow(FramelessWindow):
         refresh = getattr(self.pages.get("projects"), "refresh", None)
         if callable(refresh):
             refresh()
-
-        self._build_menu()
-        self.switch_to("srm")
-        self._restore_window_state()   # 恢复上次的窗口大小与所在页面（会覆盖上面的默认页）
-        self.resolve_office()       # 后台找 LibreOffice，不拖慢启动
 
     # ---------- 菜单栏 ----------
     def _build_menu(self):
@@ -438,8 +439,15 @@ class ShellWindow(FramelessWindow):
         silent=True 是启动自动检查：失败和新版本提示都走对话框，没新版本就不打扰；
         auto=True 会把「下载并升级」交给 UpdateDialog 倒计时自动执行。
         """
+        if getattr(self, "_update_checking", False):
+            # 已有一次在跑：不再叠线程。手动点击撞上静默自动检查时，
+            # 把这次结果升级为可见（否则用户点了没任何反馈）；auto 语义保持原样
+            if not silent and getattr(self, "_checking", None):
+                self._checking["silent"] = False
+            return
         from projects_core import updatecheck
         source = updatecheck.DEFAULT_REPO       # 固定开发者仓库，用户不可改
+        self._update_checking = True
         self._checking = {"silent": silent, "auto": auto}
         self._update_worker = Worker(updatecheck.check, self.root, source)
         self._update_worker.done.connect(self._on_update_checked)
@@ -469,6 +477,12 @@ class ShellWindow(FramelessWindow):
                            auto=bool(self.settings.get("update_auto_install", True)))
 
     def _on_update_checked(self, info, error):
+        try:
+            self._on_update_checked_inner(info, error)
+        finally:
+            self._update_checking = False
+
+    def _on_update_checked_inner(self, info, error):
         from projects_core import app_version
         from projects_core import updatecheck
         from projects_core.errtext import explain
@@ -538,6 +552,7 @@ class ShellWindow(FramelessWindow):
             self._repolish(btn, collapsed)
         for btn, label, short in ((self.btn_share, "文件互传", "传"),
                                   (self.btn_mobile, "手机看板", "看"),
+                                  (self.btn_weekly, "导出周报", "报"),
                                   (self.btn_settings, "设置", "设")):
             btn.setText(short if collapsed else label)
             self._repolish(btn, collapsed)
@@ -998,6 +1013,7 @@ class NoticeBar(QLabel):
     def __init__(self, parent):
         super().__init__(parent)
         self.setObjectName("noticeBar")
+        self.setTextFormat(Qt.TextFormat.PlainText)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setWordWrap(True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)

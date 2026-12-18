@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, asdict
 from pathlib import Path
@@ -19,6 +20,25 @@ MAX_INTERVAL_DAYS = 7
 FILENAME = "srm_config.json"
 
 
+def _as_text(value) -> str:
+    """配置文本归一：None / 列表 / 字典 / 布尔视为未填写，数字转数字串。"""
+    if value is None or isinstance(value, (bool, list, dict)):
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def _as_int(value, default: int) -> int:
+    """配置整数归一：布尔与无法解析的值回退默认。"""
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 @dataclass
 class SrmSettings:
     user: str = ""
@@ -29,24 +49,29 @@ class SrmSettings:
     workers: int = 3            # 并发抓取线程数：门户响应慢时是主要提速手段
 
     def clamp(self) -> "SrmSettings":
+        """全部字段类型归一 + 范围钳制：手改 JSON 写错类型也不能让同步崩掉。"""
+        self.user = _as_text(self.user).strip()
+        self.password = _as_text(self.password)      # 密码不 strip，空格可能是密码的一部分
+        self.password_enc = _as_text(self.password_enc).strip()
+        self.interval_days = max(MIN_INTERVAL_DAYS, min(
+            MAX_INTERVAL_DAYS, _as_int(self.interval_days, MIN_INTERVAL_DAYS)))
+        self.workers = max(1, min(6, _as_int(self.workers, 3)))
         try:
-            self.interval_days = int(self.interval_days)
+            delay = float(self.delay_seconds)
         except (TypeError, ValueError):
-            self.interval_days = MIN_INTERVAL_DAYS
-        self.interval_days = max(MIN_INTERVAL_DAYS, min(MAX_INTERVAL_DAYS, self.interval_days))
-        try:
-            self.workers = max(1, min(6, int(self.workers)))
-        except (TypeError, ValueError):
-            self.workers = 3
+            delay = 0.15
+        if isinstance(self.delay_seconds, bool) or not math.isfinite(delay):
+            delay = 0.15
+        self.delay_seconds = max(0.0, min(5.0, delay))
         return self
 
     @property
     def configured(self) -> bool:
-        return bool(self.user and self.secret())
+        return bool(_as_text(self.user).strip() and self.secret())
 
     def secret(self) -> str:
         """门户密码明文。只认密文；解不开时返回空串（原因见 SrmConfig.secret_error）。"""
-        enc = (self.password_enc or "").strip()
+        enc = _as_text(self.password_enc).strip()
         if enc:
             try:
                 return secrets.decrypt(enc)
@@ -64,15 +89,23 @@ class SrmConfig:
         self.secret_error: str | None = None    # 已保存的密码解不开时的说明
         self.save_note: str | None = None       # 保存时给界面的提示（如密码无法加密）
         self._volatile_password = ""            # 无法加密时，仅在本次运行内保留的口令
+        self._extra: dict = {}                  # 未知字段：新版写入的配置旧版保存时不丢
         self.load()
 
     def load(self) -> SrmSettings:
         self.load_error = None
-        raw, err = load_json(self.path, None, label="门户账号配置（srm_config.json）")
+        self._volatile_password = ""            # 重新读取时旧的内存口令不能残留
+        self._extra = {}
+        # 内容不是对象（列表 / 字符串等）按损坏处理：原文件留底，不悄悄覆盖
+        raw, err = load_json(self.path, None, label="门户账号配置（srm_config.json）",
+                             check=lambda data: isinstance(data, dict))
         if err:
             self.load_error = err
             self.data = SrmSettings()
         elif isinstance(raw, dict):
+            # 未知字段原样保留，保存时写回，避免新旧版本交替使用时丢配置
+            self._extra = {k: v for k, v in raw.items()
+                           if k not in SrmSettings.__dataclass_fields__}
             self.data = SrmSettings(**{k: v for k, v in raw.items()
                                        if k in SrmSettings.__dataclass_fields__}).clamp()
             if self.data.password:
@@ -89,7 +122,7 @@ class SrmConfig:
                 if migrated:
                     self.data.password_enc = migrated
                     try:
-                        dump_json(self.path, asdict(self.data))
+                        dump_json(self.path, {**self._extra, **asdict(self.data)})
                     except OSError:
                         pass
                 else:
@@ -100,7 +133,7 @@ class SrmConfig:
     def secret(self) -> str:
         """取出门户密码。加密保存的解不开时返回空串，并在 secret_error 里说明原因。"""
         self.secret_error = None
-        enc = (self.data.password_enc or "").strip()
+        enc = _as_text(self.data.password_enc).strip()
         if enc:
             try:
                 return secrets.decrypt(enc)
@@ -111,7 +144,7 @@ class SrmConfig:
     @property
     def configured(self) -> bool:
         """账号与密码是否都已配置（密码解不开时也视为未配置）。"""
-        return bool((self.data.user or "").strip() and self.secret())
+        return bool(_as_text(self.data.user).strip() and self.secret())
 
     def require_secret(self) -> str:
         """取出密码；没有配置密码时抛 RuntimeError（中文原因），供同步前调用。
@@ -138,7 +171,7 @@ class SrmConfig:
         self.save_note = None
         self.root.mkdir(parents=True, exist_ok=True)
         self.data.clamp()
-        pwd = self.data.password or ""
+        pwd = _as_text(self.data.password)
         if not pwd:
             self.data.password = ""
             self.data.password_enc = ""
@@ -160,7 +193,8 @@ class SrmConfig:
                 self._volatile_password = pwd
                 self.save_note = ("当前系统无法加密保存门户密码，密码只在本次运行期间有效，"
                                   "下次启动请重新输入（不会以明文写入磁盘）")
-        dump_json(self.path, asdict(self.data))
+        # 未知字段一并写回；已知字段以当前值为准
+        dump_json(self.path, {**self._extra, **asdict(self.data)})
         try:
             os.chmod(self.path, 0o600)
         except OSError:

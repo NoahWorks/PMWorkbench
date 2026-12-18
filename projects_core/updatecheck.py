@@ -15,7 +15,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -55,6 +57,19 @@ def version_key(text: str) -> tuple[int, ...]:
 
 def is_newer(remote: str, current: str) -> bool:
     return version_key(remote) > version_key(current)
+
+
+def _require_https(url: str, what: str = "更新地址") -> str:
+    """更新链路只允许 https：明文 http 可被中间人替换成任意安装包。"""
+    parts = urllib.parse.urlparse(str(url or "").strip())
+    if parts.scheme.lower() != "https" or not parts.netloc:
+        raise ValueError(f"{what}必须是 https:// 开头")
+    return str(url).strip()
+
+
+def _is_https(url: str) -> bool:
+    parts = urllib.parse.urlparse(str(url or "").strip())
+    return parts.scheme.lower() == "https" and bool(parts.netloc)
 
 
 # ---------------------------------------------------------------- 更新源
@@ -97,6 +112,7 @@ def github_latest(repo: str, timeout: float = 10.0) -> dict:
                  "Accept": "application/vnd.github+json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:   # noqa: S310 仅 https
+            _require_https(resp.geturl(), "GitHub 响应地址")   # 重定向后仍须 https
             data = json.loads(resp.read(512 * 1024).decode("utf-8-sig", "replace"))
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
@@ -120,7 +136,7 @@ def github_latest(repo: str, timeout: float = 10.0) -> dict:
             continue
         url = str(a.get("browser_download_url") or "")
         name = str(a.get("name") or "")
-        if url and name.lower().endswith(".zip"):
+        if _is_https(url) and name.lower().endswith(".zip"):
             assets.append({"name": name, "url": url,
                            "size": int(a.get("size") or 0)})
     return {"version": version, "notes": str(data.get("body") or "").strip(),
@@ -134,7 +150,7 @@ def _github_latest_html(repo: str, timeout: float = 10.0) -> dict:
                                  headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:   # noqa: S310 仅 https
-            final = resp.geturl()
+            final = _require_https(resp.geturl(), "GitHub 响应地址")
     except urllib.error.URLError as exc:
         raise ValueError(f"连不上 GitHub：{exc.reason}") from exc
     m = re.search(r"/releases/tag/([^/?#]+)", final)
@@ -149,8 +165,9 @@ def _github_latest_html(repo: str, timeout: float = 10.0) -> dict:
             f"https://github.com/{repo}/releases/expanded_assets/{tag}",
             headers={"User-Agent": USER_AGENT})
         with urllib.request.urlopen(areq, timeout=timeout) as resp:  # noqa: S310
+            _require_https(resp.geturl(), "GitHub 响应地址")
             html = resp.read(512 * 1024).decode("utf-8", "replace")
-    except urllib.error.URLError:
+    except (urllib.error.URLError, ValueError):
         html = ""
     seen = set()
     for href in re.findall(r'href="([^"]+/releases/download/[^"]+)"', html):
@@ -160,8 +177,14 @@ def _github_latest_html(repo: str, timeout: float = 10.0) -> dict:
         name = urllib.parse.unquote(path.rsplit("/", 1)[-1])
         if name in seen:
             continue
+        # 只接受 https 绝对地址或站内相对路径；http / 协议相对地址一律丢弃
+        if _is_https(href):
+            url = href
+        elif href.startswith("/") and not href.startswith("//"):
+            url = "https://github.com" + href
+        else:
+            continue
         seen.add(name)
-        url = href if href.startswith("http") else "https://github.com" + href
         assets.append({"name": name, "url": url, "size": 0})
     return {"version": version, "notes": "", "page": page, "assets": assets,
             "source": "github-html", "repo": repo}
@@ -183,12 +206,12 @@ def pick_asset(info: dict) -> dict | None:
 
 
 def fetch_manifest(url: str, timeout: float = 8.0) -> dict:
-    """读取自定义更新清单并做最小校验；URL 必须是 http(s)。"""
-    if not re.match(r"^https?://", url or "", re.I):
-        raise ValueError("更新源地址必须是 http:// 或 https:// 开头")
+    """读取自定义更新清单并做最小校验；URL 必须是 https（重定向后亦然）。"""
+    url = _require_https(url, "更新源地址")
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:   # noqa: S310 仅 http(s)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:   # noqa: S310 仅 https
+            _require_https(resp.geturl(), "更新源响应地址")
             raw = resp.read(256 * 1024).decode("utf-8-sig", errors="replace")
     except urllib.error.URLError as exc:
         raise ValueError(f"连不上更新源：{exc.reason}") from exc
@@ -198,45 +221,74 @@ def fetch_manifest(url: str, timeout: float = 8.0) -> dict:
         raise ValueError(f"更新源返回的不是有效 JSON：{exc}") from exc
     if not isinstance(data, dict) or not str(data.get("version", "")).strip():
         raise ValueError("更新源 JSON 缺少 version 字段")
-    data.setdefault("assets", [])
+    # 清单里声明的下载地址同样只允许 https
+    if data.get("url"):
+        _require_https(str(data["url"]), "清单下载地址")
+    assets = []
+    for a in data.get("assets") or []:
+        if isinstance(a, dict) and _is_https(str(a.get("url") or "")):
+            assets.append(a)
+    data["assets"] = assets
     data.setdefault("source", "manifest")
     return data
 
 
 # ---------------------------------------------------------------- 下载
 
-def check(root: Path, repo_or_url: str = "") -> dict:
-    """统一入口：默认走开发者仓库 Release，其它来源只在开发调试时显式传入。"""
+def check(root: Path, repo_or_url: str = "", current: str = "") -> dict:
+    """统一入口：默认走开发者仓库 Release，其它来源只在开发调试时显式传入。
+
+    不新于当前版本的更新不提供可下载附件（防降级），但仍返回版本信息，
+    界面据此提示「已是最新版本」，不改变原有调用语义。
+    """
     raw = str(repo_or_url or "").strip()
     if not raw:
         raw = DEFAULT_REPO
     repo = parse_repo(raw)
     if repo:
-        return github_latest(repo)
-    if re.match(r"^https?://", raw, re.I):
-        return fetch_manifest(raw)
-    raise ValueError(f"更新源无效：{raw}")
+        info = github_latest(repo)
+    elif re.match(r"^https?://", raw, re.I):
+        info = fetch_manifest(raw)          # http 会在 fetch_manifest 里被拒绝
+    else:
+        raise ValueError(f"更新源无效：{raw}")
+    if not current:
+        from .app_version import __version__ as current
+    if not is_newer(str(info.get("version") or ""), current):
+        info = {**info, "assets": [], "up_to_date": True}
+    return info
 
 
 def download(url: str, dest: Path, timeout: float = 30.0,
-             progress=None, cancelled=None) -> Path:
-    """流式下载到 dest（.part 临时文件，完成后再改名）；返回最终路径。
+             progress=None, cancelled=None, version: str = "") -> Path:
+    """流式下载到 dest（随机名临时文件，完成后再改名）；返回最终路径。
 
     progress(done, total, text) 用于界面进度；cancelled() 为 True 时尽快退出。
+    version 为待下载版本（不传则尝试从 dest 文件名解析）；能确定版本且
+    不新于当前版本时拒绝下载，防降级。无法确定版本时不拦截（保持旧语义）。
     """
-    if not re.match(r"^https?://", url or "", re.I):
-        raise ValueError("下载地址必须是 http:// 或 https:// 开头")
+    url = _require_https(url, "下载地址")
     dest = Path(dest)
+    if not version:
+        m = re.search(r"[vV]?(\d+\.\d+(?:\.\d+)?)", dest.name)
+        version = m.group(1) if m else ""
+    if version:
+        from .app_version import __version__ as current
+        if not is_newer(version, current):
+            raise ValueError(f"版本 {version} 不新于当前版本 {current}，已拒绝下载")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(dest.name + ".part")
+    # 随机临时名（同目录，保证 replace 原子）：固定 .part 名会被预置符号链接劫持
+    fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=dest.name + ".", suffix=".part")
+    tmp = Path(tmp_name)
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:   # noqa: S310 仅 http(s)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:   # noqa: S310 仅 https
+            _require_https(resp.geturl(), "下载响应地址")
             total = int(resp.headers.get("Content-Length") or 0)
             if total > MAX_DOWNLOAD:
                 raise ValueError(f"安装包过大（{total // 1024 // 1024}MB），已拒绝下载")
             done = 0
-            with open(tmp, "wb") as f:
+            with os.fdopen(fd, "wb") as f:
+                fd = -1
                 while True:
                     if cancelled is not None and cancelled():
                         raise InterruptedError("已取消下载")
@@ -250,6 +302,11 @@ def download(url: str, dest: Path, timeout: float = 30.0,
                     if progress is not None:
                         progress(done, total, dest.name)
     except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             tmp.unlink(missing_ok=True)
         except OSError:

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import zlib
 from datetime import date, datetime, timedelta
@@ -86,10 +87,30 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
 
 
 def _text(value) -> str:
-    return "" if value is None else str(value)
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    return str(value)
 
 
-def _parse_date(value: str) -> date | None:
+def _as_int(value, default: int) -> int:
+    """整数参数归一：布尔与无法解析的值回退默认。"""
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _parse_date(value) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
     text = _text(value).strip().replace("-", "/").replace(".", "/")
     for fmt in ("%Y/%m/%d", "%Y%m%d"):
         try:
@@ -110,23 +131,38 @@ def _auto_plan(deadline: str, today: date | None = None) -> str:
     return plan.isoformat()
 
 
-def _item_key(row: sqlite3.Row) -> str:
-    return json.dumps([row["process_id"], row["stage"], row["item_id"], row["seq"]],
+def _row_get(row, key) -> str:
+    """读行字段：老库缺列时回空串，不让快照整批失败。"""
+    try:
+        return _text(row[key])
+    except (KeyError, IndexError, TypeError):
+        return ""
+
+
+def _item_key(row) -> str:
+    return json.dumps([_row_get(row, "process_id"), _row_get(row, "stage"),
+                       _row_get(row, "item_id"), _row_get(row, "seq")],
                       ensure_ascii=False, separators=(",", ":"))
 
 
 def snapshot(conn: sqlite3.Connection) -> dict:
-    """读取用于差异比较的用户字段；抓取时间和内部 stageId 不参与比较。"""
+    """读取用于差异比较的用户字段；抓取时间和内部 stageId 不参与比较。
+
+    计划完成时间只存用户手填值，不存自动计划：自动计划随「今天」漂移
+    （进入窗口后每天往后挪），存进快照会让每次同步都误报
+    「计划完成时间改变」；截止日变化本身已由 deadline 字段单独报告。
+    逾期统计需要有效计划时，再由手填值 + 截止日现场派生（见 _overdue）。
+    """
     processes = {}
     for row in conn.execute("SELECT * FROM pqa_process"):
-        processes[row["process_id"]] = {k: _text(row[k]) for k in PROCESS_FIELDS}
+        processes[_row_get(row, "process_id")] = {
+            k: _row_get(row, k) for k in PROCESS_FIELDS}
     items = {}
     for row in conn.execute("SELECT * FROM pqa_item"):
-        data = {k: _text(row[k]) for k in ITEM_FIELDS}
-        data.update({k: _text(row[k]) for k in ("process_id", "stage", "item_id", "seq")})
-        manual = _text(row["plan_date"]).strip()
-        data["plan_date"] = manual
-        data["plan_effective"] = manual or _auto_plan(data["deadline"])
+        data = {k: _row_get(row, k) for k in ITEM_FIELDS}
+        data.update({k: _row_get(row, k)
+                     for k in ("process_id", "stage", "item_id", "seq")})
+        data["plan_date"] = _row_get(row, "plan_date").strip()
         items[_item_key(row)] = data
     return {"processes": processes, "items": items}
 
@@ -156,8 +192,10 @@ def _event(events: list[dict], change_type: str, entity_type: str, proc: dict,
 def diff(before: dict, after: dict) -> list[dict]:
     """比较两个快照，新增实体只记一条新增，不重复展开其全部字段。"""
     events: list[dict] = []
-    old_procs, new_procs = before.get("processes", {}), after.get("processes", {})
-    old_items, new_items = before.get("items", {}), after.get("items", {})
+    before = before if isinstance(before, dict) else {}
+    after = after if isinstance(after, dict) else {}
+    old_procs, new_procs = before.get("processes") or {}, after.get("processes") or {}
+    old_items, new_items = before.get("items") or {}, after.get("items") or {}
 
     for pid in sorted(new_procs.keys() - old_procs.keys()):
         proc = dict(new_procs[pid], process_id=pid)
@@ -176,19 +214,22 @@ def diff(before: dict, after: dict) -> list[dict]:
     removed_processes = old_procs.keys() - new_procs.keys()
     for key in sorted(new_items.keys() - old_items.keys()):
         item = new_items[key]
-        proc = dict(new_procs.get(item["process_id"], {}), process_id=item["process_id"])
+        proc = dict(new_procs.get(item.get("process_id", ""), {}),
+                    process_id=item.get("process_id", ""))
         _event(events, "item_added", "item", proc, item, field="item", new=item.get("name", ""))
     for key in sorted(old_items.keys() - new_items.keys()):
         item = old_items[key]
         # 整个零件被移除时只报告零件移除，避免同一事项再刷一批“移除事项”。
-        if item["process_id"] in removed_processes:
+        if item.get("process_id", "") in removed_processes:
             continue
-        proc = dict(old_procs.get(item["process_id"], {}), process_id=item["process_id"])
+        proc = dict(old_procs.get(item.get("process_id", ""), {}),
+                    process_id=item.get("process_id", ""))
         _event(events, "item_removed", "item", proc, item, field="item", old=item.get("name", ""))
     for key in sorted(new_items.keys() & old_items.keys()):
         old, new = old_items[key], new_items[key]
-        proc = dict(new_procs.get(new["process_id"], old_procs.get(new["process_id"], {})),
-                    process_id=new["process_id"])
+        proc = dict(new_procs.get(new.get("process_id", ""),
+                                  old_procs.get(new.get("process_id", ""), {})),
+                    process_id=new.get("process_id", ""))
         old_status, new_status = old.get("status", "").upper(), new.get("status", "").upper()
         completed = new_status in COMPLETED_STATUSES and old_status not in COMPLETED_STATUSES
         closed = (new_status in CLOSED_STATUSES and old_status not in CLOSED_STATUSES
@@ -199,9 +240,12 @@ def diff(before: dict, after: dict) -> list[dict]:
         elif closed:
             _event(events, "item_closed", "item", proc, new, field="status",
                    old=old.get("status", ""), new=new.get("status", ""))
-        if old.get("plan_effective", "") != new.get("plan_effective", ""):
+        # 只比手填计划：自动计划随日期漂移、且由截止日派生，不算变更。
+        # 旧快照里残留的 plan_effective 一律忽略，避免升级后首同步误报一批。
+        if _text(old.get("plan_date")).strip() != _text(new.get("plan_date")).strip():
             _event(events, "plan_date_changed", "item", proc, new, field="plan_date",
-                   old=old.get("plan_effective", ""), new=new.get("plan_effective", ""))
+                   old=_text(old.get("plan_date")).strip(),
+                   new=_text(new.get("plan_date")).strip())
         for field in ITEM_FIELDS:
             if old.get(field, "") == new.get(field, ""):
                 continue
@@ -239,7 +283,7 @@ def record_save(conn: sqlite3.Connection, before: dict, after: dict, synced_at: 
 
 
 def batches(conn: sqlite3.Connection, limit: int = 100) -> list[dict]:
-    limit = max(1, min(int(limit), MAX_SYNC_BATCHES))
+    limit = max(1, min(_as_int(limit, 100), MAX_SYNC_BATCHES))
     rows = conn.execute(
         "SELECT id,synced_at,change_count FROM srm_change_batch "
         "WHERE kind='sync' ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
@@ -260,16 +304,19 @@ def events(conn: sqlite3.Connection, batch_id: int | None = None, change_type: s
     args: list = []
     if batch_id is not None:
         sql += " AND e.batch_id=?"
-        args.append(int(batch_id))
+        args.append(_as_int(batch_id, -1))
     if change_type:
         sql += " AND e.change_type=?"
         args.append(change_type)
     if stage:
         sql += " AND e.stage=?"
         args.append(stage)
-    if part_no.strip():
-        sql += " AND UPPER(e.part_no) LIKE ?"
-        args.append("%" + part_no.strip().upper() + "%")
+    part_no = _text(part_no).strip()
+    if part_no:
+        # LIKE 通配符转义：零件号里的 % / _ 不能当通配符扩大匹配范围
+        sql += " AND UPPER(e.part_no) LIKE ? ESCAPE '\\'"
+        args.append("%" + part_no.upper().replace("\\", "\\\\")
+                    .replace("%", "\\%").replace("_", "\\_") + "%")
     sql += " ORDER BY e.id DESC"
     return [{k: row[k] for k in row.keys()} for row in conn.execute(sql, args)]
 
@@ -282,11 +329,20 @@ def _synced_date(text: str) -> date:
 
 
 def _overdue(snapshot_data: dict, as_of: date) -> int:
+    """截至 as_of 已逾期的事项数。
+
+    快照不存自动计划，这里按「手填优先、否则截止日倒推」现场派生，
+    派生基准日取 as_of 本身：结果只取决于手填值与截止日，不再受
+    当初是哪天同步的随机影响。旧快照的 plan_effective 同样忽略。
+    """
     count = 0
-    for item in snapshot_data.get("items", {}).values():
-        if not item.get("item_id") or item.get("status", "").upper() not in ACTIVE_STATUSES:
+    items = (snapshot_data or {}).get("items") or {}
+    for item in items.values():
+        if not _text(item.get("item_id")).strip() or \
+                _text(item.get("status")).strip().upper() not in ACTIVE_STATUSES:
             continue
-        plan = _parse_date(item.get("plan_effective", ""))
+        manual = _text(item.get("plan_date")).strip()
+        plan = _parse_date(manual or _auto_plan(_text(item.get("deadline")), as_of))
         if plan is not None and plan < as_of:
             count += 1
     return count
@@ -301,12 +357,19 @@ def trends(conn: sqlite3.Connection, reference_date: date | str | None = None,
     """
     if isinstance(reference_date, str):
         reference_date = date.fromisoformat(reference_date)
+    if isinstance(reference_date, datetime):
+        reference_date = reference_date.date()
     end_date = reference_date or date.today()
-    weeks = max(1, min(int(weeks), 52))
+    weeks = max(1, min(_as_int(weeks, 4), 52))
     current_start = end_date - timedelta(days=end_date.weekday())
     all_events = events(conn)
-    snapshots = [(row["synced_at"], _unpack(row["snapshot"])) for row in conn.execute(
-        "SELECT synced_at,snapshot FROM srm_change_batch ORDER BY id")]
+    snapshots = []
+    for row in conn.execute(
+            "SELECT synced_at,snapshot FROM srm_change_batch ORDER BY id"):
+        try:
+            snapshots.append((row["synced_at"], _unpack(row["snapshot"])))
+        except Exception:      # noqa: BLE001  单条快照损坏不拖垮整个趋势
+            continue
     result = []
     for offset in range(weeks - 1, -1, -1):
         start = current_start - timedelta(weeks=offset)
@@ -337,12 +400,24 @@ def trends(conn: sqlite3.Connection, reference_date: date | str | None = None,
     return {"weeks": result, "current_overdue": result[-1]["overdue"] if result else 0}
 
 
+# 合法数值（带符号整数 / 小数 / 科学计数 / 百分比）：原样写入，不加引号前缀
+_NUMERIC_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?%?$")
+
+
 def _safe_cell(value):
+    """防 Excel 公式注入：门户文本以 =、+、-、@（含前导空白后）开头时按文本保存。
+
+    合法数值字符串（如 -123）与数值类型原样保留，不破坏数据。
+    """
     if value is None:
         return ""
+    if isinstance(value, (int, float, bool)):
+        return value
     text = str(value)
-    # 门户文本不能直接变成 Excel 公式。
-    return "'" + text if text.startswith(("=", "+", "-", "@")) else text
+    stripped = text.lstrip(" \t\r\n")
+    if stripped[:1] in ("=", "+", "-", "@") and not _NUMERIC_RE.match(stripped):
+        return "'" + text
+    return text
 
 
 def _write_excel(rows: list[dict], path: str, title: str) -> int:
@@ -394,6 +469,8 @@ def export_week(conn: sqlite3.Connection, path: str,
                 reference_date: date | str | None = None) -> int:
     if isinstance(reference_date, str):
         reference_date = date.fromisoformat(reference_date)
+    if isinstance(reference_date, datetime):
+        reference_date = reference_date.date()
     today = reference_date or date.today()
     start = today - timedelta(days=today.weekday())
     end = start + timedelta(days=6)

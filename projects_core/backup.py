@@ -24,6 +24,7 @@ import hashlib
 import os
 import shutil
 import sqlite3
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -69,7 +70,9 @@ class BackupError(OSError):
 # ---------------------------------------------------------------- 工具
 
 def _safe_name(name: str) -> str:
-    return name.replace("/", "_").replace("\\", "_").lstrip(".")
+    # 不能去掉开头的点：settings.json 与旧版 .settings.json 是两个文件，
+    # 去掉点后同名，后备份的会把先备份的覆盖掉，恢复时只剩一份。
+    return name.replace("/", "_").replace("\\", "_")
 
 
 def _reason(exc: BaseException) -> str:
@@ -114,7 +117,7 @@ def _dir_size(path: Path) -> int:
 def _copy_file(src: Path, target: Path) -> None:
     """按字节复制一个文件；先写临时文件再改名，失败不在目标位置留下残缺文件。"""
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f".{target.name}.tmp")
+    tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
     try:
         shutil.copy2(src, tmp)
         os.replace(tmp, target)
@@ -129,7 +132,7 @@ def _copy_file(src: Path, target: Path) -> None:
 def _copy_sqlite(src: Path, target: Path) -> None:
     """用 SQLite 在线备份接口复制一个库文件；先写临时文件再改名，失败不留残缺文件。"""
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f".{target.name}.tmp")
+    tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
     for leftover in (tmp, Path(str(tmp) + "-journal"), Path(str(tmp) + "-wal")):
         try:
             leftover.unlink()
@@ -156,7 +159,7 @@ def _copy_sqlite(src: Path, target: Path) -> None:
 
 
 def _copy_tree(src: Path, target: Path, previous: Path | None = None,
-               overwrite: bool = False) -> None:
+               overwrite: bool = False, prune_extra: bool = False) -> None:
     """复制完整目录；与上一快照相比未变化的文件优先用硬链接复用。
 
     大小或修改时间变化时必须重新复制。硬链接不可用时回退到普通复制，因此每个
@@ -164,12 +167,18 @@ def _copy_tree(src: Path, target: Path, previous: Path | None = None,
 
     overwrite=True 用于「从备份恢复」：目标文件已存在时用快照里的版本替换。
     备份本身必须保持 overwrite=False，否则会覆盖比上一份快照更新的现场文件。
+    prune_extra=True 同样只用于恢复：快照里没有、目标里多出来的文件一并删掉，
+    否则恢复后是「旧快照 + 恢复前新文件」的混杂状态（恢复前已自动备份当前状态）。
     """
     target.mkdir(parents=True, exist_ok=True)
+    src_files: set[Path] = set()
+    src_dirs: set[Path] = set()
     for dirpath, _dirs, files in os.walk(src):
         rel = Path(dirpath).relative_to(src)
+        src_dirs.add(rel)
         (target / rel).mkdir(parents=True, exist_ok=True)
         for fn in files:
+            src_files.add(rel / fn)
             s = Path(dirpath) / fn
             d = target / rel / fn
             if d.exists():
@@ -194,6 +203,25 @@ def _copy_tree(src: Path, target: Path, previous: Path | None = None,
                         except OSError:
                             pass        # 文件系统不支持或拒绝硬链接时仍生成完整副本
             _copy_file(s, d)
+    if prune_extra:
+        for dirpath, dirs, files in os.walk(target, topdown=False):
+            rel = Path(dirpath).relative_to(target)
+            for fn in files:
+                if rel / fn not in src_files:
+                    try:
+                        (Path(dirpath) / fn).unlink()
+                    except OSError:
+                        pass
+            for dn in dirs:
+                extra = Path(dirpath) / dn
+                if rel / dn not in src_dirs:
+                    try:
+                        if extra.is_symlink():
+                            extra.unlink()
+                        else:
+                            extra.rmdir()       # 只删已清空的空目录，不递归强删
+                    except OSError:
+                        pass
 
 
 def _backup_folders(base: Path) -> list[Path]:
@@ -456,6 +484,10 @@ def migrate_data_report(old_root, new_root) -> tuple[list[str], list[str], list[
             continue
         try:
             if src.suffix in (".db", ".sqlite"):
+                # 目标位置若残留旧的边车文件（库文件本身不在），会被回放到
+                # 刚复制过来的库上；复制前先清掉，复制出的库已是完整副本。
+                for suffix in SIDECAR_SUFFIXES:
+                    (new_root / f"{name}{suffix}").unlink(missing_ok=True)
                 _copy_sqlite(src, dst)
             else:
                 _copy_file(src, dst)
@@ -597,24 +629,47 @@ def apply_pending_restore(root) -> str | None:
     if not source.is_dir():
         (root / PENDING_RESTORE).unlink(missing_ok=True)
         raise BackupError(f"备份「{name}」已不存在，恢复请求已取消。")
-    # 先给当前状态留一份：恢复本身也是一次破坏性操作，必须能再退回来
-    auto_backup(root)
+    # 先给当前状态留一份：恢复本身也是一次破坏性操作，必须能再退回来。
+    # 用开库前的原样备份（按字节复制）：当前库可能正是损坏/被占用才需要恢复，
+    # 走 SQLite 接口的 auto_backup 会先失败，把恢复本身挡住。
+    backup_before_open(root)
     if not source.is_dir():
         raise BackupError("所选备份在留底过程中被自动清理了，本次恢复已取消（当前数据未改动）。")
     try:
-        # 库的边车文件先清掉：留着旧的 -wal 会被 SQLite 当成最新事务回放
-        for suffix in SIDECAR_SUFFIXES:
-            side = root / f"projects.db{suffix}"
-            if side.exists():
-                side.unlink()
         for fname in FILES:
             src = source / fname
-            if src.is_file():
+            if not src.is_file():
+                continue
+            if Path(fname).suffix in (".db", ".sqlite"):
+                # 所有库（含 SRM 的 valeo_srm.sqlite）的边车文件都要处理：
+                # 先清掉当前的旧 -wal/-shm/-journal，否则会被 SQLite 当成
+                # 最新事务回放到恢复出来的库上，新旧混杂；快照里带了边车
+                # （开库前原样备份）时再把快照的边车一并恢复。
+                for suffix in SIDECAR_SUFFIXES:
+                    side = root / f"{fname}{suffix}"
+                    if side.exists():
+                        side.unlink()
                 _copy_file(src, root / fname)
+                for suffix in SIDECAR_SUFFIXES:
+                    snap_side = source / f"{fname}{suffix}"
+                    if snap_side.is_file():
+                        _copy_file(snap_side, root / f"{fname}{suffix}")
+            else:
+                _copy_file(src, root / fname)
+        # settings.json 与旧版 .settings.json 是一对：快照里只有其中一个时，
+        # 另一个若留着当前版本，启动时会优先读 settings.json，
+        # 恢复出来的旧设置等于没生效。快照里没有的那个一并清掉。
+        for present, absent in (("settings.json", ".settings.json"),
+                                (".settings.json", "settings.json")):
+            if (source / present).is_file() and not (source / absent).is_file():
+                (root / absent).unlink(missing_ok=True)
         for dname in list(dict.fromkeys(BACKUP_DIRS + DATA_DIRS)):
             src = source / dname
             if src.is_dir():
-                _copy_tree(src, root / dname, overwrite=True)
+                # 只对备份范围内的目录做「快照为准」的清理：_回收站/文件互传
+                # 不在自动备份范围里，恢复前的留底也救不回它们，不能删。
+                _copy_tree(src, root / dname, overwrite=True,
+                           prune_extra=dname in BACKUP_DIRS)
     except OSError as exc:
         raise BackupError(f"恢复「{name}」时出错：{_reason(exc)}") from exc
     (root / PENDING_RESTORE).unlink(missing_ok=True)

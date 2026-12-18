@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import html
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
@@ -87,8 +88,10 @@ class TimelineCanvas(QWidget):
     def set_data(self, rows: list[Row], start: date, end: date, daily_end: date):
         self.rows = rows
         self.start = start
-        self.end = end
-        self.daily_end = min(daily_end, end)
+        # 范围固定今天起 30 天：调用方传得更宽也要钳住，否则列宽/最小宽度被撑爆，
+        # 轴外事件画到画布外看不见、还占着点击区域
+        self.end = max(start, min(end, start + timedelta(days=30)))
+        self.daily_end = min(daily_end, self.end)
         # QScrollArea 的 widgetResizable 只认 minimumSize，不认 sizeHint：
         # 不在这里撑高，画布会被压成视口高度，超出的行永远看不到，也不出现滚动条
         self.setMinimumHeight(HEADER_H + max(3, len(rows)) * ROW_H + 12)
@@ -139,8 +142,7 @@ class TimelineCanvas(QWidget):
         day_w = self._day_w()
         total_w = LEFT_W + self._days() * day_w
         # 滚动偏移：表头要固定在视口顶部，否则往下翻就不知道圆点对应哪天
-        vp = self.parentWidget()
-        off = float(self.mapFrom(vp, QPoint(0, 0)).y()) if vp is not None else 0.0
+        off = self._scroll_offset()
 
         # 行背景 + 横线：只画真实存在的行。之前铺满控件高度，
         # 零件只有两三行时右侧几十条空行和真行长得一样，分不清哪行有内容
@@ -175,10 +177,6 @@ class TimelineCanvas(QWidget):
         p.setPen(QPen(QColor(C["border_strong"]), 1))
         p.drawLine(QPointF(LEFT_W, off), QPointF(LEFT_W, grid_bottom))
 
-        # 表头最后画：固定粘在可见顶部，盖住滚上来的行
-        self._draw_axis(p, total_w, day_w, top=off, grid_bottom=grid_bottom)
-        self._draw_left_header(p, off)
-
         if not self.rows:
             p.setPen(QColor(C["text_faint"]))
             f = p.font()
@@ -206,7 +204,21 @@ class TimelineCanvas(QWidget):
             p.setPen(QColor(C["text_faint"]))
             p.drawText(area, Qt.AlignmentFlag.AlignCenter,
                        "当前 30 天内无计划事项\n逾期事项已集中标记在最左侧")
+        # 表头最后画：固定粘在可见顶部，盖住滚上来的行与空状态提示，
+        # 否则滚动后提示块会穿透到粘顶表头上面
+        self._draw_axis(p, total_w, day_w, top=off, grid_bottom=grid_bottom)
+        self._draw_left_header(p, off)
         p.end()
+
+    def _scroll_offset(self) -> float:
+        """粘顶表头在画布坐标里的 y：视口左上角映射到画布的位置。"""
+        vp = self.parentWidget()
+        return float(self.mapFrom(vp, QPoint(0, 0)).y()) if vp is not None else 0.0
+
+    def _in_sticky_header(self, pos) -> bool:
+        """pos 是否落在粘顶表头上。表头盖住的行不能再响应点击/悬停（穿透）。"""
+        top = self._scroll_offset()
+        return top <= pos.y() < top + HEADER_H
 
     def _draw_axis(self, p: QPainter, total_w: float, day_w: float, top: float = 0.0,
                    grid_bottom: float | None = None):
@@ -316,7 +328,10 @@ class TimelineCanvas(QWidget):
         # 同一天的所有事项 / 待办合并成一个点，点开看明细
         by_day: dict[date, list[Ev]] = {}
         for e in r.events:
-            by_day.setdefault(e.day, []).append(e)
+            # 30 天范围外的事件不画（待办可定到很远）：画出去会落到轴外，
+            # 既看不见又留一个点不到的点击区；到期进范围后自然会出现
+            if self.start <= e.day <= self.end:
+                by_day.setdefault(e.day, []).append(e)
 
         for day in sorted(by_day):
             evs = by_day[day]
@@ -376,11 +391,23 @@ class TimelineCanvas(QWidget):
 
     def mouseMoveEvent(self, ev):
         pos = ev.position()
+        if self._in_sticky_header(pos):
+            # 表头下面盖着的行不响应悬停，否则鼠标在表头上会弹出被盖住那天的提示
+            if self.toolTip():
+                self.setToolTip("")
+            if self._hover is not None:
+                self._hover = None
+                self.update()
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            super().mouseMoveEvent(ev)
+            return
         # 悬停在日期点上：可点开当天明细，先把「哪天、几项」提示出来
         for rect, payload, kind in self._rects:
             if kind == "day" and rect.contains(pos):
                 self.setCursor(Qt.CursorShape.PointingHandCursor)
-                tip = self.day_tip(payload)
+                # 提示里含待办/事项原文：转义后用 <qt> 包住，
+                # 否则原文里的 <...> 会被工具提示当 HTML 吞掉
+                tip = "<qt>" + html.escape(self.day_tip(payload)).replace("\n", "<br>") + "</qt>"
                 if self.toolTip() != tip:
                     self.setToolTip(tip)
                 if self._hover is not None:
@@ -403,6 +430,9 @@ class TimelineCanvas(QWidget):
 
     def mousePressEvent(self, ev):
         pos = ev.position()
+        if self._in_sticky_header(pos):
+            super().mousePressEvent(ev)   # 点表头不能穿透到被它盖住的行/圆点
+            return
         for rect, payload, kind in self._rects:
             if rect.contains(pos):
                 if kind == "day":

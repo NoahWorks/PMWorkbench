@@ -147,17 +147,23 @@ def convert(exe: str, src: Path, out_dir: Path, fmt: str, timeout: int = 180) ->
     """
     src, out_dir = Path(src), Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    produced = out_dir / (src.stem + "." + fmt.split(":")[0])
     with _LOCK:
         profile = Path(tempfile.mkdtemp(prefix="lo_profile_"))
+        # 先转到 out_dir 内的临时目录，成功后再改名到位：旧同名产物不会
+        # 让失败的转换误报成功，失败时旧产物也原样保留。
+        tmp_out = Path(tempfile.mkdtemp(prefix=".lo_out_", dir=out_dir))
         try:
             cmd = [exe, "--headless", "--norestore", "--nologo", "--nolockcheck",
                    f"-env:UserInstallation={profile.as_uri()}",
-                   "--convert-to", fmt, "--outdir", str(out_dir), str(src)]
+                   "--convert-to", fmt, "--outdir", str(tmp_out), str(src)]
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-            produced = out_dir / (src.stem + "." + fmt.split(":")[0])
-            if not produced.exists():
+            tmp_produced = tmp_out / produced.name
+            if r.returncode != 0 or not tmp_produced.is_file():
                 detail = (r.stderr or r.stdout or "").strip()[:300]
                 raise RuntimeError(f"LibreOffice 转换失败（exit {r.returncode}）：{detail}")
+            tmp_produced.replace(produced)
             return produced
         finally:
             shutil.rmtree(profile, ignore_errors=True)
+            shutil.rmtree(tmp_out, ignore_errors=True)

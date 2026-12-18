@@ -16,9 +16,14 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 from .jsonstore import dump_json, load_json
+
+# 多个 AppSettings 实例（主窗口、设置页、CPK 页各自建）可能同时保存；
+# 进程内用同一把锁串行化「重读-合并-写入」，避免互相覆盖。
+_LOCK = threading.RLock()
 
 FILENAME = "settings.json"
 #: 旧版本的隐藏文件名，只用于读取迁移，不再写入
@@ -49,35 +54,112 @@ DEFAULTS: dict[str, object] = {
 }
 
 
+def _normalize(key: str, value):
+    """按默认值类型归一一个设置值；类型不对又归一不了时回退默认值。
+
+    手工改 settings.json 时很容易把布尔写成 "false"、把数字写成 "6"：
+    前者在 Python 里是真值，后者会让 int(...) 之外的比较/运算出问题，
+    所以读入和 set() 时都先过一遍这里。
+    """
+    default = DEFAULTS[key]
+    if isinstance(default, bool) or default is None:
+        # portal_visible 的默认值是 None，取值只能是 None 或布尔
+        if value is None:
+            return None if default is None else default
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)) and value in (0, 1):
+            return bool(value)
+        if isinstance(value, str):
+            v = value.strip().casefold()
+            if v in ("true", "1", "yes", "y", "是", "开"):
+                return True
+            if v in ("false", "0", "no", "n", "否", "关"):
+                return False
+        return default
+    if isinstance(default, int):
+        if isinstance(value, bool):
+            return default
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        if isinstance(value, str):
+            try:
+                return int(value.strip())
+            except ValueError:
+                try:
+                    num = float(value.strip())
+                except ValueError:
+                    return default
+                return int(num) if num.is_integer() else default
+        return default
+    # 字符串项：数字可以无损转成文本，列表/字典等一律回退默认
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    return default
+
+
 class AppSettings:
     def __init__(self, root: Path):
         self.root = Path(root)
         self.path = Path(root) / FILENAME
         self.legacy_path = Path(root) / LEGACY_FILENAME
         self.data: dict = dict(DEFAULTS)
-        self._migrate_legacy()
-        self.reload()
+        # 文件里本版本不认识的键（新版本写入的设置等）原样保留，保存时写回，
+        # 不能因为用旧版本打开一次就把它们抹掉。
+        self._extra: dict = {}
+        # 上次读入/保存时的快照：save() 据此判断本实例改了哪些键，
+        # 只把这些键覆盖到文件最新内容上，不冲掉其他实例刚保存的修改。
+        self._loaded: dict = dict(DEFAULTS)
+        self._loaded_extra: dict = {}
+        # 旧文件迁移后若新文件没写成，内存里保留旧设置，不再 reload 成默认值
+        if not self._migrate_legacy() or self.path.exists():
+            self.reload()
 
-    def _migrate_legacy(self) -> None:
-        """旧版隐藏文件 → 新文件名。只在旧文件存在、新文件不存在时执行一次。"""
+    @staticmethod
+    def _absorb(raw) -> tuple[dict, dict]:
+        """把文件内容拆成（已知键归一后的完整数据，未知键原样）。"""
+        data = dict(DEFAULTS)
+        extra: dict = {}
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if k in DEFAULTS:
+                    data[k] = _normalize(k, v)
+                else:
+                    extra[k] = v
+        return data, extra
+
+    def _migrate_legacy(self) -> bool:
+        """旧版隐藏文件 → 新文件名。只在旧文件存在、新文件不存在时执行一次。
+
+        返回是否已把旧设置读进内存。
+        """
         if self.path.exists() or not self.legacy_path.is_file():
-            return
+            return False
         raw, _err = load_json(self.legacy_path, None,
                               label="软件设置（.settings.json）",
                               check=lambda v: isinstance(v, dict))
         if not isinstance(raw, dict):
-            return
-        self.data.update({k: v for k, v in raw.items() if k in DEFAULTS})
+            return False
+        self.data, self._extra = self._absorb(raw)
         try:
             self.save()                      # 旧文件保留，避免迁移失败时丢设置
         except OSError:
             pass
+        return True
 
     def reload(self) -> None:
-        raw, _err = load_json(self.path, None, label="软件设置（settings.json）",
-                              check=lambda v: isinstance(v, dict))
-        if isinstance(raw, dict):
-            self.data.update({k: v for k, v in raw.items() if k in DEFAULTS})
+        """重新读文件。文件不存在/损坏/删了某个键时对应项回到默认值，
+        不保留内存里的旧值（否则「删掉设置想恢复默认」永远不生效）。"""
+        with _LOCK:
+            raw, _err = load_json(self.path, None, label="软件设置（settings.json）",
+                                  check=lambda v: isinstance(v, dict))
+            self.data, self._extra = self._absorb(raw)
+            self._loaded = dict(self.data)
+            self._loaded_extra = dict(self._extra)
 
     def get(self, key: str, default=None):
         return self.data.get(key, default)
@@ -85,8 +167,30 @@ class AppSettings:
     def set(self, key: str, value) -> None:
         if key not in DEFAULTS:
             raise KeyError(f"未知设置项：{key}")
-        self.data[key] = value
+        self.data[key] = _normalize(key, value)
         self.save()
 
     def save(self) -> None:
-        dump_json(self.path, self.data)
+        with _LOCK:
+            # 保存前重读：以文件最新内容为底，只覆盖本实例真正改过的键，
+            # 未知键和其他实例刚保存的修改都保留下来。
+            raw, _err = load_json(self.path, None, label="软件设置（settings.json）",
+                                  check=lambda v: isinstance(v, dict))
+            if isinstance(raw, dict):
+                merged, extra = self._absorb(raw)
+                for k in DEFAULTS:
+                    if self.data.get(k) != self._loaded.get(k):
+                        merged[k] = _normalize(k, self.data.get(k))
+                if self._extra != self._loaded_extra:
+                    extra = dict(self._extra)
+            else:
+                # 文件不存在或已损坏（损坏的原文件已由 load_json 留底）：
+                # 以内存数据为准写入，不把现有设置重置成默认值。
+                merged = {k: _normalize(k, self.data.get(k)) for k in DEFAULTS}
+                extra = dict(self._extra)
+            payload = dict(merged)
+            payload.update(extra)
+            dump_json(self.path, payload)
+            self.data, self._extra = merged, extra
+            self._loaded = dict(merged)
+            self._loaded_extra = dict(extra)

@@ -45,6 +45,7 @@ class TrashDialog(QDialog):
         lay.addWidget(tip)
 
         self.tb = QTableWidget(0, 3)
+        self.tb.itemSelectionChanged.connect(self._sync_buttons)
         self.tb.setHorizontalHeaderLabels(["删除时间", "类型", "内容"])
         self.tb.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         # 统一表格样式（行高、表头高、无网格线、隔行底色、整行选中、只读）
@@ -94,13 +95,27 @@ class TrashDialog(QDialog):
                 if c == 2 or text_width(str(text)) > 18:
                     item.setToolTip(str(text))
                 self.tb.setItem(r, c, item)
-        empty = not self._metas
         table_empty_hint(self.tb, "回收站是空的")     # 按行数刷新显隐与位置
-        self.btn_restore.setEnabled(not empty)
-        self.btn_purge.setEnabled(not empty)
+        # 默认选中第一条，按钮状态随选中同步；空列表不选中、按钮保持禁用
+        if self._metas:
+            self.tb.selectRow(0)
+        else:
+            self.tb.clearSelection()
+            self.tb.setCurrentCell(-1, -1)
+        self._sync_buttons()
+
+    def _sync_buttons(self):
+        has = self._selected() is not None
+        for button in (getattr(self, "btn_restore", None),
+                       getattr(self, "btn_purge", None)):
+            if button is not None:
+                button.setEnabled(has)
 
     def _selected(self) -> dict | None:
-        r = self.tb.currentRow()
+        # 以实际选中行为准：currentRow 在取消选中后仍停在旧行
+        model = self.tb.selectionModel()
+        rows = model.selectedRows() if model else []
+        r = rows[0].row() if rows else -1
         return self._metas[r] if 0 <= r < len(self._metas) else None
 
     def _restore(self):
@@ -125,8 +140,13 @@ class TrashDialog(QDialog):
         if not Msg.ask(self, "彻底删除", f"确定彻底删除「{what}」？\n\n彻底删除后无法找回。",
                        yes="彻底删除", no="取消", danger=True):
             return
-        trash.purge(self.root, meta)
-        self._load()
+        try:
+            trash.purge(self.root, meta)
+        except Exception as exc:  # noqa: BLE001  失败要提示，不能崩；列表照常刷新
+            Msg.warn(self, "无法彻底删除",
+                     f"这条内容没能彻底删除：\n{exc}\n\n它仍保留在回收站中。")
+        finally:
+            self._load()
 
     def _open_folder(self):
         folder = self.root / trash.TRASH_DIR

@@ -105,7 +105,7 @@ def category_of(rel_path: str) -> tuple[str, str]:
     取路径里最深一级命中的标准目录：「3.1 PPAP/3.1.5 CPK-PPK/x.xlsx」算 cpk，
     直接放在父级的「3.1 PPAP/提交清单.xlsx」算 ppap；不在标准目录下的归 unsorted。
     """
-    parts = rel_path.replace('\\', '/').split('/')
+    parts = str(rel_path or '').replace('\\', '/').split('/')
     hit = ('0. 待分类', 'unsorted')
     for i in range(1, len(parts)):
         prefix = '/'.join(parts[:i])
@@ -143,9 +143,9 @@ def locate_dest(project_dir: Path, part_nos: list[str], filename: str,
     code = code if code in FOLDER_MAP else classify(filename)
     dest_dir = project_dir / FOLDER_MAP.get(code, FOLDER_MAP['unsorted'])
 
-    pns = [safe_name(x, 30) for x in part_nos if str(x or '').strip()]
+    pns = [safe_name(x, 30) for x in (part_nos or []) if str(x or '').strip()]
     if len(pns) >= 2:
-        up = Path(filename).name.upper()
+        up = Path(str(filename or '')).name.upper()
         hit = next((x for x in pns if x.upper() in up), None)
         if hit:
             dest_dir = dest_dir / hit

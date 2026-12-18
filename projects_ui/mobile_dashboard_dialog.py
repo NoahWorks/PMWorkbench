@@ -5,8 +5,8 @@ snapshot_provider 是零参数 callable，只在本对话框所在的 UI 线程�
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtCore import QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QGuiApplication, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel,
     QListWidget, QListWidgetItem, QPushButton, QVBoxLayout,
@@ -16,6 +16,28 @@ from projects_core.mobile_dashboard import MobileDashboardServer
 
 from .lanshare_dialog import QrView
 from .theme import C, FS
+
+
+class _FixedQrView(QrView):
+    """固定白底黑码的二维码（深色主题下也不能反色，否则扫码器识别不了）。"""
+
+    def paintEvent(self, ev):  # noqa: N802  Qt 接口名
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor("#ffffff"))       # 白底（含静区边距）
+        matrix = getattr(self, "_matrix", [])
+        if matrix:
+            n = len(matrix)
+            # 四周至少留 1 个模块宽的白色静区（矩阵本身还带 border）
+            cell = min(self.width(), self.height()) / (n + 2)
+            off = cell
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#000000"))                # 黑码
+            for y, row in enumerate(matrix):
+                for x, v in enumerate(row):
+                    if v:
+                        p.drawRect(QRectF(off + x * cell, off + y * cell,
+                                          cell + 0.6, cell + 0.6))
+        p.end()
 
 
 class MobileDashboardDialog(QDialog):
@@ -46,7 +68,7 @@ class MobileDashboardDialog(QDialog):
         row = QHBoxLayout(card)
         row.setContentsMargins(18, 18, 18, 18)
         row.setSpacing(20)
-        self.qr = QrView()
+        self.qr = _FixedQrView()
         row.addWidget(self.qr, 0, Qt.AlignmentFlag.AlignTop)
 
         right = QVBoxLayout()
@@ -107,7 +129,7 @@ class MobileDashboardDialog(QDialog):
         self._start()
 
     def _choose_scope(self) -> None:
-        """O19：勾选要分享的项目；全不选等于恢复「全部项目」。"""
+        """O19：勾选要分享的项目；全不选就是不发布任何项目，绝不能当成全部。"""
         dlg = QDialog(self)
         dlg.setWindowTitle("选择分享范围")
         dlg.resize(420, 460)
@@ -134,7 +156,12 @@ class MobileDashboardDialog(QDialog):
         checked = [lst.item(i).data(Qt.ItemDataRole.UserRole)
                    for i in range(lst.count())
                    if lst.item(i).checkState() == Qt.CheckState.Checked]
-        if len(checked) == len(self._all_projects) or not checked:
+        if not checked:
+            # provider 语义：None=全部、空集=不发布任何项目。全不选必须传空集，
+            # 以前这里把空集也归成 None，用户以为关掉了分享、实际把全部项目发了出去。
+            self._scope_ids = set()
+            self.btn_scope.setText("分享范围：未选项目（不发布）")
+        elif len(checked) == len(self._all_projects):
             self._scope_ids = None
             self.btn_scope.setText("分享范围：全部项目")
         else:

@@ -17,7 +17,9 @@ _LEVEL_CN = {"overdue": "已逾期", "today": "今天到期", "soon": "3 天内"
 
 
 def _cell(text) -> str:
-    return str(text or "").replace("|", "\\|").replace("\n", " ")
+    # Markdown 注入防护：竖线/换行不能破坏表格结构或伪造新行
+    return (str(text or "").replace("|", "\\|")
+            .replace("\r", " ").replace("\n", " "))
 
 
 def _count_attachments(rows: list[ProjectCard], att_root: Path) -> int:
@@ -100,11 +102,11 @@ def build_weekly(projects: list[Project], ships: list[dict],
     else:
         for t in dash.todo[:40]:
             tag = _LEVEL_CN.get(t.level, "")
-            line = f"- [{t.kind}] {_cell(t.content)}"
+            line = f"- [{_cell(t.kind)}] {_cell(t.content)}"
             if t.project_name:
-                line += f" —— {t.project_name}"
+                line += f" —— {_cell(t.project_name)}"
             if t.due:
-                line += f"（计划 {t.due}"
+                line += f"（计划 {_cell(t.due)}"
                 line += f"，{tag}" if tag else ""
                 line += "）"
             add(line)

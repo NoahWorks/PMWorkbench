@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import math
+from html import escape
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QHBoxLayout, QHeaderView,
@@ -185,8 +188,10 @@ class ShipDialog(QDialog):
         head.addWidget(tip)
         head.addStretch()
         btn_add = QPushButton("＋ 添加零件")
+        btn_add.setAutoDefault(False)      # 回车不能被默认按钮抢走（见 keyPressEvent）
         btn_add.clicked.connect(lambda: self._add_item_row())
         btn_del = QPushButton("删除所选行")
+        btn_del.setAutoDefault(False)
         btn_del.setObjectName("dangerText")
         btn_del.clicked.connect(self._remove_item_rows)
         head.addWidget(btn_add)
@@ -244,12 +249,15 @@ class ShipDialog(QDialog):
 
         btns = QHBoxLayout()
         self.error_label = QLabel("")
+        self.error_label.setTextFormat(Qt.TextFormat.PlainText)   # 报错里含用户填的日期等原文
         self.error_label.setStyleSheet(f"color: {C['danger']}; font-size: 12px;")
         btns.addWidget(self.error_label)
         btns.addStretch()
         cancel = QPushButton("取消")
+        cancel.setAutoDefault(False)
         cancel.clicked.connect(self.reject)
         ok = QPushButton("保存" if record else "新建")
+        ok.setAutoDefault(False)
         ok.setObjectName("accent")
         ok.clicked.connect(self._save)
         btns.addWidget(cancel)
@@ -393,9 +401,10 @@ class ShipDialog(QDialog):
             "shipped": "已填写实际发货日", "delayed": "计划日期已过，未填写实际发货日",
             "planned": "未到计划发货日", "ready": "已备货",
         }[status]
+        self.status_preview.setTextFormat(Qt.TextFormat.RichText)
         self.status_preview.setText(
-            f'状态：<span style="color:{status_colors(label)[0]};font-weight:600">{label}</span>'
-            f'&nbsp;&nbsp;<span style="color:{C["text_faint"]}">（{reason}）</span>')
+            f'状态：<span style="color:{status_colors(label)[0]};font-weight:600">{escape(label)}</span>'
+            f'&nbsp;&nbsp;<span style="color:{C["text_faint"]}">（{escape(reason)}）</span>')
 
     def _save(self):
         """校验必填项后写库；零件明细逐行校验零件号、数量与箱数。"""
@@ -421,6 +430,12 @@ class ShipDialog(QDialog):
                 errors.append(f"实际发货日：{actual_bad}")
                 field_error(self.edits["actual_date"], f"日期格式应为 yyyy-MM-dd：{actual_bad}")
                 marked += 1
+        if item["recv_date"]:
+            recv_bad = date_problem(item["recv_date"])
+            if recv_bad:
+                errors.append(f"签收日期：{recv_bad}")
+                field_error(self.edits["recv_date"], f"日期格式应为 yyyy-MM-dd：{recv_bad}")
+                marked += 1
         rows = item["items"]
         if not rows:
             errors.append("至少填写一个零件")
@@ -429,15 +444,18 @@ class ShipDialog(QDialog):
             if not (row.get("part_no") or row.get("part_name")):
                 errors.append(f"第 {n} 行缺少零件号")
             try:
-                if float(row.get("qty") or 0) <= 0:
+                qty = float(row.get("qty") or 0)
+                if not math.isfinite(qty) or qty <= 0:   # nan/inf 也不能放行
                     raise ValueError
             except ValueError:
                 errors.append(f"第 {n} 行数量需为正数")
             if row.get("box_qty"):
                 try:
-                    float(row["box_qty"])
+                    box_qty = float(row["box_qty"])
+                    if not math.isfinite(box_qty) or box_qty <= 0:
+                        raise ValueError
                 except ValueError:
-                    errors.append(f"第 {n} 行箱数须为数字")
+                    errors.append(f"第 {n} 行箱数须为正数")
         if errors:
             prefix = "已标红的字段请修改；" if marked else ""
             self.error_label.setText(prefix + "请检查以下项：" + "、".join(dict.fromkeys(errors)))
@@ -477,11 +495,29 @@ class ShipDialog(QDialog):
         super().reject()
 
     def keyPressEvent(self, event):
-        """回车等同「保存」；有校验问题时留在对话框里显示原因。"""
+        """回车只在普通单行输入框里等同「保存」；校验失败时留在对话框里显示原因。
+
+        焦点在按钮上时回车应触发那个按钮（Tab 到「取消」按回车却保存是最危险的误触发）；
+        在下拉框、勾选框、零件表格编辑器里回车是确认当前选择/单元格，也不能整单保存。
+        """
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not (
                 event.modifiers() & (Qt.KeyboardModifier.ControlModifier
                                      | Qt.KeyboardModifier.AltModifier)):
-            self._save()
-            event.accept()
-            return
+            focus = self.focusWidget()
+            if isinstance(focus, QPushButton):
+                focus.click()
+                event.accept()
+                return
+            in_table = False
+            widget = focus
+            while widget is not None:
+                if widget is self.table:
+                    in_table = True
+                    break
+                widget = widget.parentWidget()
+            if (isinstance(focus, QLineEdit) and not in_table
+                    and not isinstance(focus.parentWidget(), QComboBox)):
+                self._save()
+                event.accept()
+                return
         super().keyPressEvent(event)

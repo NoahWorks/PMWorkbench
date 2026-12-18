@@ -58,6 +58,20 @@ def copy_extra_dirs(old_root, new_root) -> list[str]:
     return done
 
 
+class _TestSettings:
+    """测试发送用的内存快照：只提供 get()，不写 settings.json。
+
+    reminders.send_test 只读 reminder_kind / reminder_webhook，
+    用当前输入框的值组一份快照即可，不必先把未确认的设置保存下来。
+    """
+
+    def __init__(self, values: dict):
+        self._values = dict(values)
+
+    def get(self, key, default=None):
+        return self._values.get(key, default)
+
+
 class SettingsDialog(QDialog):
     def __init__(self, settings: AppSettings, known: str | None = None, parent=None,
                  on_changed=None):
@@ -65,6 +79,10 @@ class SettingsDialog(QDialog):
         self.settings = settings
         self.on_changed = on_changed          # 回收站里恢复了数据后，通知外界刷新界面
         self._portal_guard = False
+        # 门户开关：打开时记下原状。切换只改待生效状态并立即显示/隐藏，
+        # 落盘推迟到「保存」；点「取消」恢复原状（见 _restore_portal）。
+        self._portal_original = self._portal_enabled()
+        self._portal_pending = self._portal_original
         self.worker: Worker | None = None
         self._test_worker: Worker | None = None
         self._found: str | None = known
@@ -138,6 +156,7 @@ class SettingsDialog(QDialog):
         safe_row.addWidget(self.btn_backup_dir)
         safe_row.addWidget(self.btn_restore)
         safe_row.addWidget(self.btn_verify)
+        safe_row.addWidget(self.btn_diag)
         safe_row.addWidget(self.btn_trash)
         safe_row.addStretch()
         layout.addLayout(safe_row)
@@ -147,7 +166,7 @@ class SettingsDialog(QDialog):
         # ---------- 门户页面 ----------
         layout.addWidget(self._h1("门户页面"))
         self.chk_portal = QCheckBox("显示「门户」页面（开启需验证门户登录）")
-        self.chk_portal.setChecked(self._portal_enabled())
+        self.chk_portal.setChecked(self._portal_original)
         self.chk_portal.toggled.connect(self._on_portal_toggled)
         layout.addWidget(self.chk_portal)
         layout.addWidget(self._note(
@@ -475,8 +494,8 @@ class SettingsDialog(QDialog):
         if self._portal_guard:
             return
         if not checked:
-            self.settings.set("portal_visible", False)
-            self.settings.save()
+            # 只记待生效状态并立即隐藏页面，不落盘；取消时恢复，保存时才写。
+            self._portal_pending = False
             self._notify_portal(False)
             return
         # 勾选只是一次请求：先回退，验证通过后再真正打开
@@ -487,12 +506,23 @@ class SettingsDialog(QDialog):
         dlg = PortalVerifyDialog(self.settings.root, self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
-        self.settings.set("portal_visible", True)
-        self.settings.save()
+        # 验证通过立即显示（保持原有预期），但落盘推迟到「保存」；
+        # 点「取消」会把显示状态恢复成打开对话框时的原状。
+        self._portal_pending = True
         self._portal_guard = True
         self.chk_portal.setChecked(True)
         self._portal_guard = False
         self._notify_portal(True)
+
+    def _restore_portal(self) -> None:
+        """取消/关窗：门户显示状态恢复成打开对话框时的原状，设置文件未曾改动。"""
+        if self._portal_pending == self._portal_original:
+            return
+        self._portal_pending = self._portal_original
+        self._portal_guard = True
+        self.chk_portal.setChecked(self._portal_original)
+        self._portal_guard = False
+        self._notify_portal(self._portal_original)
 
     def _notify_portal(self, enabled: bool) -> None:
         shell = self.parent()
@@ -550,26 +580,26 @@ class SettingsDialog(QDialog):
         from projects_core import diagnostics
         self.btn_diag.setEnabled(False)
         self.btn_diag.setText("正在生成…")
-
-        def work():
-            return diagnostics.build_bundle(self.settings.root, self.settings)
-
-        def done(path, err=None):
-            self.btn_diag.setEnabled(True)
-            self.btn_diag.setText("生成诊断包…")
-            if err:
-                Msg.error(self, "诊断包生成失败", f"打包时出错：\n{err}")
-                return
-            if path is None:
-                return
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).parent)))
-            Msg.success(self, "诊断包已生成",
-                        f"已保存到：\n{path}\n\n"
-                        "把这个文件发给维护人员即可；设置里的 webhook 等敏感值不会被写入。")
-
-        self._diag_worker = Worker(work)
-        self._diag_worker.done.connect(done)
+        # 完成回调接绑定方法并排队到主线程：接闭包没有接收者对象，
+        # 跨线程连接类型由发送方决定，可能在子线程里直接改控件/弹窗。
+        self._diag_worker = Worker(diagnostics.build_bundle,
+                                   self.settings.root, self.settings)
+        self._diag_worker.done.connect(self._on_diag_done,
+                                       Qt.ConnectionType.QueuedConnection)
         self._diag_worker.start()
+
+    def _on_diag_done(self, path, err=None):
+        self.btn_diag.setEnabled(True)
+        self.btn_diag.setText("生成诊断包…")
+        if err:
+            Msg.error(self, "诊断包生成失败", f"打包时出错：\n{err}")
+            return
+        if path is None:
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).parent)))
+        Msg.success(self, "诊断包已生成",
+                    f"已保存到：\n{path}\n\n"
+                    "把这个文件发给维护人员即可；设置里的 webhook 等敏感值不会被写入。")
 
     # ---------- 检测 ----------
     def _detect(self, known: str | None = None):
@@ -630,8 +660,10 @@ class SettingsDialog(QDialog):
         # 早先没传，界面上既没有进度也停不下来
         self.worker = Worker(office_install.ensure, Path(self.settings.root), mirror)
         self.worker.bind_progress()
-        self.worker.progress.connect(self._on_dl_progress)
-        self.worker.done.connect(self._on_dl_done)
+        self.worker.progress.connect(self._on_dl_progress,
+                                     Qt.ConnectionType.QueuedConnection)
+        self.worker.done.connect(self._on_dl_done,
+                                 Qt.ConnectionType.QueuedConnection)
         self.worker.start()
 
     def _stop_download(self):
@@ -704,7 +736,11 @@ class SettingsDialog(QDialog):
                     "LibreOffice 已安装并自动填入路径，点击「保存」后生效。")
 
     def _reminder_values(self) -> None:
-        """把提醒区的当前输入写回 settings.json（测试与保存共用）。"""
+        """把提醒区的当前输入写回 settings.json（只在点「保存」时调用）。
+
+        AppSettings.set() 每次都会落盘，所以测试发送绝不能走这里；
+        update_auto_check 界面上没有开关，也不能在这里写死 True 覆盖用户原有选择。
+        """
         url = self.remind_edit.text().strip()
         self.settings.set("reminder_enabled", bool(self.chk_remind.isChecked()))
         self.settings.set("reminder_muted", bool(self.chk_mute.isChecked()))
@@ -714,12 +750,12 @@ class SettingsDialog(QDialog):
         self.settings.set("reminder_morning", bool(self.chk_morning.isChecked()))
         self.settings.set("reminder_noon", bool(self.chk_noon.isChecked()))
         self.settings.set("reminder_evening", bool(self.chk_evening.isChecked()))
-        self.settings.set("update_auto_check", True)
         self.settings.set("update_auto_install", bool(self.chk_auto_install.isChecked()))
         self.settings.set("update_check_hours", int(self.cmb_check_hours.currentData() or 6))
 
     def _test_reminder(self):
-        self._reminder_values()
+        # 测试发送只用当前输入组内存快照，不保存未确认的设置；
+        # 点「取消」后提醒/更新设置应与打开对话框时完全一致。
         kind = str(self.kind_combo.currentData() or "wecom")
         text = self.remind_edit.text().strip()
         if kind in ("wecom", "dingtalk") and not text.lower().startswith("http"):
@@ -734,13 +770,13 @@ class SettingsDialog(QDialog):
             return
         self.btn_test_remind.setEnabled(False)
         self.remind_status.setText("正在发送测试消息……")
-        root = Path(str(getattr(self.settings, "root", "") or "."))
-
-        def work():
-            return reminders.send_test(self.settings)
-
-        self._test_worker = Worker(work)
-        self._test_worker.done.connect(self._on_test_done)
+        snapshot = _TestSettings({
+            "reminder_kind": kind,
+            "reminder_webhook": text,
+        })
+        self._test_worker = Worker(reminders.send_test, snapshot)
+        self._test_worker.done.connect(self._on_test_done,
+                                       Qt.ConnectionType.QueuedConnection)
         self._test_worker.start()
 
     def _on_kind_changed(self, *_a):
@@ -790,6 +826,9 @@ class SettingsDialog(QDialog):
                          "请稍候再试；如长时间没有响应，可先停止下载再关闭本窗口。")
                 return
         self._apply_pending_root()
+        # 门户开关到保存时才落盘（切换时只改了显示状态）
+        self.settings.set("portal_visible", bool(self._portal_pending))
+        self._portal_original = self._portal_pending
         self.settings.set("soffice_path", self.path_edit.text().strip().strip('"'))
         self.settings.set("cpk_verify_office", bool(self.chk_verify.isChecked()))
         self.settings.set("cpk_allow_upgrade", bool(self.chk_upgrade.isChecked()))
@@ -804,6 +843,7 @@ class SettingsDialog(QDialog):
                      "请稍候再试。")
             return
         self._pending_root = None          # 取消：待生效的存储位置一并作废
+        self._restore_portal()             # 取消：门户显示恢复原状（未曾落盘）
         super().reject()
 
     def closeEvent(self, event):  # noqa: N802  Qt 接口名
@@ -814,4 +854,5 @@ class SettingsDialog(QDialog):
                      "请稍候再试。")
             return
         self._pending_root = None
+        self._restore_portal()
         super().closeEvent(event)

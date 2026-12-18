@@ -6,10 +6,15 @@
 from __future__ import annotations
 
 import json
+import threading
 from datetime import datetime
 from pathlib import Path
 
 from .jsonstore import dump_json, load_json
+
+# 发货保存、项目保存等可能在不同线程同时记历史；进程内串行化读-改-写，
+# 避免两条记录互相覆盖（后写的那份把先写的冲掉）。
+_LOCK = threading.RLock()
 
 MAX_ENTRIES = 3000
 
@@ -62,9 +67,12 @@ FILENAME = 'history.json'             # 数据根目录下的文件名
 
 
 def _valid(raw) -> bool:
+    # entries 里混入非对象元素时 recent() 会直接崩；整文件按损坏处理
+    # （load_json 会先留底），而不是读进来再在界面上报错。
     if isinstance(raw, list):
-        return True
-    return isinstance(raw, dict) and isinstance(raw.get('entries', []), list)
+        return all(isinstance(e, dict) for e in raw)
+    return (isinstance(raw, dict) and isinstance(raw.get('entries', []), list)
+            and all(isinstance(e, dict) for e in raw.get('entries', [])))
 
 
 class History:
@@ -84,37 +92,53 @@ class History:
         return (st.st_mtime_ns, st.st_size)
 
     def load(self) -> dict:
-        sig = self._signature()
-        if self._cache is not None and sig is not None and sig == self._sig:
-            return self._cache
-        raw, _err = load_json(self.path, None, label='变更历史（history.json）', check=_valid)
-        if raw is None:
-            data = {'schema_version': 1, 'entries': []}
-        elif isinstance(raw, list):
-            data = {'schema_version': 1, 'entries': raw}
-        else:
-            raw.setdefault('entries', [])
-            data = raw
-        self._cache, self._sig = data, sig
-        return data
+        with _LOCK:
+            sig = self._signature()
+            if self._cache is not None and sig is not None and sig == self._sig:
+                return self._cache
+            raw, _err = load_json(self.path, None, label='变更历史（history.json）', check=_valid)
+            if raw is None:
+                data = {'schema_version': 1, 'entries': []}
+            elif isinstance(raw, list):
+                data = {'schema_version': 1, 'entries': raw}
+            else:
+                raw.setdefault('entries', [])
+                data = raw
+            # 签名用读之前取的那个：读的期间文件被别的窗口改过时，
+            # 下次 load 会因签名不符重新读，而不是把旧内容当最新缓存。
+            self._cache, self._sig = data, sig
+            return data
 
     def save(self, d: dict) -> None:
-        d['schema_version'] = 1
-        dump_json(self.path, d)
-        self._cache, self._sig = d, self._signature()
+        with _LOCK:
+            if not isinstance(d, dict):
+                d = {'entries': []}
+            entries = d.get('entries')
+            # 类型归一：entries 不是对象列表时只保留能读的对象条目，
+            # 避免把坏结构写回文件、下次读入时整文件被判损坏。
+            d['entries'] = [e for e in entries if isinstance(e, dict)] \
+                if isinstance(entries, list) else []
+            if len(d['entries']) > MAX_ENTRIES:
+                d['entries'] = d['entries'][-MAX_ENTRIES:]
+            d['schema_version'] = 1
+            dump_json(self.path, d)
+            self._cache, self._sig = d, self._signature()
 
     def log(self, kind: str, rid: str, action: str,
             changes: list[dict] | None = None, title: str = '') -> None:
-        d = self.load()
-        d['entries'].append({
-            'ts': datetime.now().isoformat(timespec='seconds'),
-            'kind': kind, 'rid': rid, 'action': action,
-            'title': title, 'changes': changes or [],
-        })
-        if len(d['entries']) > MAX_ENTRIES:
-            d['entries'] = d['entries'][-MAX_ENTRIES:]
-        self.save(d)
+        with _LOCK:
+            # load() 按签名判断文件是否被别的实例改过；锁保证本进程内
+            # 「读-追加-写」不被另一条 log 插队覆盖。
+            d = self.load()
+            d['entries'].append({
+                'ts': datetime.now().isoformat(timespec='seconds'),
+                'kind': kind, 'rid': rid, 'action': action,
+                'title': title, 'changes': changes or [],
+            })
+            self.save(d)
 
     def recent(self, kind: str, rid: str, limit: int = 20) -> list[dict]:
-        out = [e for e in self.load()['entries'] if e.get('kind') == kind and e.get('rid') == rid]
-        return out[-limit:][::-1]
+        with _LOCK:
+            entries = list(self.load()['entries'])
+        out = [e for e in entries if e.get('kind') == kind and e.get('rid') == rid]
+        return out[-limit:][::-1] if limit and limit > 0 else []

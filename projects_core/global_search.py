@@ -100,7 +100,10 @@ def _join(parts: Iterable[object]) -> str:
 
 
 def _terms(query: str) -> list[str]:
-    return [x for x in _norm(query).split(" ") if x]
+    # 纯标点词不参与子串匹配（否则搜「-」会命中一大片）；全为标点时返回空，
+    # search() 据此返回空结果。含字母/数字/汉字的词原样保留。
+    return [x for x in _norm(query).split(" ")
+            if x and any(ch.isalnum() for ch in x)]
 
 
 def _score(candidate: _Candidate, query: str, terms: list[str]) -> float | None:

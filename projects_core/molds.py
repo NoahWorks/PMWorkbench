@@ -15,6 +15,7 @@ import hashlib
 import os
 import re
 import shutil
+import threading
 import uuid
 from datetime import date, datetime
 from pathlib import Path
@@ -45,6 +46,10 @@ DATE_FIELDS = {
 }
 _ID_RE = re.compile(r"^M[0-9a-f]{12}$")
 _SNAPSHOT_ID_RE = re.compile(r"^S[0-9a-f]{12}$")
+
+# 多个 MoldStore 实例可能同时存在；进程内串行化读-改-写，
+# 再配合保存前的签名检查，避免旧实例覆盖新记录。
+_LOCK = threading.RLock()
 
 
 def _text(value, field: str) -> str:
@@ -138,14 +143,40 @@ class MoldStore:
         self.data_dir = self.root / DATA_DIR
         self.path = self.data_dir / DATA_FILENAME
         self.snapshot_root = self.root / SNAPSHOT_DIR
+        self._items: list[dict] = []
+        self._sig: tuple | None = None
+        self._load()
+
+    def _signature(self):
+        try:
+            st = self.path.stat()
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+    def _load(self) -> None:
+        sig = self._signature()       # 读前取签名，读期间被改过下次会重读
         data, error = load_json(
             self.path, {"version": 1, "items": []}, label="模具台账",
             check=lambda x: isinstance(x, dict) and isinstance(x.get("items"), list))
         if error:
             raise ValueError(f"{error}；为避免覆盖原数据，本次未保存任何修改")
-        self._items: list[dict] = []
+        items: list[dict] = []
+        seen: set[str] = set()
         for index, raw in enumerate(data["items"], 1):
-            self._items.append(self._read_record(raw, index))
+            record = self._read_record(raw, index)
+            if record["id"] in seen:
+                # 重复 id 会让编辑/归档误伤另一条记录，按台账损坏处理
+                raise ValueError(f"模具台账存在重复 ID：{record['id']}")
+            seen.add(record["id"])
+            items.append(record)
+        self._items = items
+        self._sig = sig
+
+    def _reload_if_changed(self) -> None:
+        """文件被别的实例改过时先重读，避免用旧台账覆盖新记录。"""
+        if self._signature() != self._sig:
+            self._load()
 
     def _read_record(self, raw: dict, index: int) -> dict:
         if not isinstance(raw, dict):
@@ -165,8 +196,12 @@ class MoldStore:
             "updated_at": _text(raw.get("updated_at", ""), "更新时间"),
             "snapshots": [],
         })
+        seen_snaps: set[str] = set()
         for snap in snapshots:
             checked = self._read_snapshot(snap, mold_id)
+            if checked["id"] in seen_snaps:
+                raise ValueError(f"模具 {mold_id} 存在重复快照 ID：{checked['id']}")
+            seen_snaps.add(checked["id"])
             self._snapshot_file(mold_id, checked["path"], must_exist=False)
             record["snapshots"].append(checked)
         return record
@@ -204,6 +239,7 @@ class MoldStore:
 
     def _save(self) -> None:
         dump_json(self.path, {"version": 1, "items": self._items})
+        self._sig = self._signature()
 
     def _find(self, mold_id: str) -> dict:
         self._check_id(mold_id)
@@ -223,6 +259,11 @@ class MoldStore:
         return result
 
     def create(self, payload: dict) -> dict:
+        with _LOCK:
+            self._reload_if_changed()
+            return self._create(payload)
+
+    def _create(self, payload: dict) -> dict:
         record = _clean_payload(payload)
         now = _now()
         record.update({
@@ -238,6 +279,11 @@ class MoldStore:
         return self.get(record["id"])
 
     def update(self, mold_id: str, payload: dict) -> dict:
+        with _LOCK:
+            self._reload_if_changed()
+            return self._update(mold_id, payload)
+
+    def _update(self, mold_id: str, payload: dict) -> dict:
         record = self._find(mold_id)
         before = copy.deepcopy(record)
         try:
@@ -272,6 +318,11 @@ class MoldStore:
 
     def archive(self, mold_id: str) -> dict:
         """仅归档，不删除 JSON 记录、快照或任何源文件。"""
+        with _LOCK:
+            self._reload_if_changed()
+            return self._archive(mold_id)
+
+    def _archive(self, mold_id: str) -> dict:
         record = self._find(mold_id)
         previous_archived = record["archived"]
         previous_time = record["updated_at"]
@@ -287,6 +338,11 @@ class MoldStore:
 
     def add_snapshot(self, mold_id: str, source_path: Path | str, kind: str) -> dict:
         """复制一个快照并登记 hash；同名文件用递增序号保留多个版本。"""
+        with _LOCK:
+            self._reload_if_changed()
+            return self._add_snapshot(mold_id, source_path, kind)
+
+    def _add_snapshot(self, mold_id: str, source_path: Path | str, kind: str) -> dict:
         record = self._find(mold_id)
         kind = _text(kind, "快照类别")
         if kind not in SNAPSHOT_KINDS:

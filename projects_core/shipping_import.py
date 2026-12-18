@@ -551,25 +551,28 @@ def commit_preview(store: ShipStore, preview: ImportPreview, expected_fingerprin
     if _ledger_token(ledger) != preview.ledger_token:
         raise PreviewStaleError("预览后发货台账已变化，请重新生成预览后再导入")
     staged, entries = _stage_records(store, ledger, preview)
-    # 预演可能耗时，保存前再读一次；期间其他窗口改过台账同样不能盲写。
-    if _ledger_token(store.load()) != preview.ledger_token:
-        raise PreviewStaleError("预演期间发货台账已变化，请重新生成预览后再导入")
-    batch_id = f"SHI-{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}"
-    undo_path = _undo_path(store)
-    undo_data = _load_undo(undo_path)
-    previous_undo = deepcopy(undo_data)
-    undo_data["batches"].append({
-        "batch_id": batch_id, "status": "applied",
-        "created_at": datetime.now().isoformat(timespec="seconds"),
-        "source_path": preview.source_path, "sheet": preview.sheet,
-        "duplicate_policy": preview.duplicate_policy, "entries": entries,
-    })
-    dump_json(undo_path, undo_data)
-    try:
-        store.save(staged)                    # 真实台账只有这一次写入
-    except Exception:
-        dump_json(undo_path, previous_undo)   # 台账未变，也不留下虚假的撤销批次
-        raise
+    # 解析/预演（长耗时）已在锁外完成；只在复核+落盘的短临界区持锁，
+    # 避免阻塞其他窗口的保存，也堵住复核与写入之间的竞态窗口。
+    with store._guard():
+        # 预演可能耗时，保存前再读一次；期间其他窗口改过台账同样不能盲写。
+        if _ledger_token(store.load()) != preview.ledger_token:
+            raise PreviewStaleError("预演期间发货台账已变化，请重新生成预览后再导入")
+        batch_id = f"SHI-{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}"
+        undo_path = _undo_path(store)
+        undo_data = _load_undo(undo_path)
+        previous_undo = deepcopy(undo_data)
+        undo_data["batches"].append({
+            "batch_id": batch_id, "status": "applied",
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "source_path": preview.source_path, "sheet": preview.sheet,
+            "duplicate_policy": preview.duplicate_policy, "entries": entries,
+        })
+        dump_json(undo_path, undo_data)
+        try:
+            store.save(staged)                    # 真实台账只有这一次写入
+        except Exception:
+            dump_json(undo_path, previous_undo)   # 台账未变，也不留下虚假的撤销批次
+            raise
     for entry in entries:
         after = entry["after"]
         title = f"{after.get('project', '')} · {after.get('customer', '')}"
@@ -669,25 +672,32 @@ def undo_import(store: ShipStore, preview: UndoPreview, expected_fingerprint: st
                 history_entries.append(("update", entry.ship_id,
                                         diff(current, entry.before, _HISTORY_FIELDS), title))
                 result.restored += 1
-        if preview.actionable:
-            if _ledger_token(store.load()) != preview.ledger_token:
-                raise PreviewStaleError("撤销准备期间台账已变化，请重新检查影响范围")
-            store.save(updated_ledger)
-            ledger_saved = True
-        saved_status = {entry.ship_id: entry.action for entry in preview.entries}
-        for entry in batch.get("entries", []):
-            entry["undo_status"] = saved_status.get(str(entry.get("ship_id") or ""), "conflict")
-        batch["status"] = "undone"
-        batch["undone_at"] = datetime.now().isoformat(timespec="seconds")
-        batch["undo_conflicts"] = result.conflicts
-        dump_json(undo_path, undo_data)
+        # 回收站等准备工作已在锁外完成；落盘短临界区才持锁，
+        # 撤销记录在锁内重读，避免覆盖并发提交/撤销写入的批次。
+        with store._guard():
+            if preview.actionable:
+                if _ledger_token(store.load()) != preview.ledger_token:
+                    raise PreviewStaleError("撤销准备期间台账已变化，请重新检查影响范围")
+                store.save(updated_ledger)
+                ledger_saved = True
+            undo_data = _load_undo(undo_path)
+            previous_undo = deepcopy(undo_data)
+            batch = _find_batch(undo_data, preview.batch_id)
+            saved_status = {entry.ship_id: entry.action for entry in preview.entries}
+            for entry in batch.get("entries", []):
+                entry["undo_status"] = saved_status.get(str(entry.get("ship_id") or ""), "conflict")
+            batch["status"] = "undone"
+            batch["undone_at"] = datetime.now().isoformat(timespec="seconds")
+            batch["undo_conflicts"] = result.conflicts
+            dump_json(undo_path, undo_data)
     except Exception:
         for meta in reversed(trash_entries):
             trash_rollback(store.path.parent, meta)
         try:
-            if ledger_saved:
-                store.save(ledger)
-            dump_json(undo_path, previous_undo)
+            with store._guard():
+                if ledger_saved:
+                    store.save(ledger)
+                dump_json(undo_path, previous_undo)
         except Exception:
             pass
         raise
@@ -705,6 +715,12 @@ def export_issues(issues: list[ImportIssue], out_path) -> Path:
     sheet.append(("工作表", "Excel行号", "字段", "原因", "原值"))
     for issue in issues:
         sheet.append((issue.sheet, issue.row, field_label(issue.field), issue.reason, issue.value))
+    for row in sheet.iter_rows():
+        for cell in row:
+            v = cell.value
+            if isinstance(v, str) and v.lstrip(" \t\r\n")[:1] in ("=", "+", "-", "@", "|", "%"):
+                cell.data_type = "s"      # 强制文本，防公式注入
+                cell.quotePrefix = True
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = sheet.dimensions
     for column, width in zip("ABCDE", (20, 12, 20, 52, 28)):

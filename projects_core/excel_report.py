@@ -150,7 +150,7 @@ def build_report(projects: list[Project], ships: list[dict], root: Path,
                    ("已结项", sum(1 for c in dash.projects if c.status == "已结项")),
                    ("已取消", sum(1 for c in dash.projects if c.status == "已取消"))]
     for i, (name, val) in enumerate(status_rows, start=1):
-        data_ws.cell(row=i, column=1, value=name)
+        S.guard_formula(data_ws.cell(row=i, column=1, value=name))
         data_ws.cell(row=i, column=2, value=val)
     todo_rows = [("逾期", int(k.get("todo_overdue", 0) or 0)),
                  ("今天", int(k.get("todo_today", 0) or 0)),
@@ -160,14 +160,14 @@ def build_report(projects: list[Project], ships: list[dict], root: Path,
                               - int(k.get("todo_today", 0) or 0)
                               - int(k.get("todo_soon", 0) or 0)))]
     for i, (name, val) in enumerate(todo_rows, start=9):
-        data_ws.cell(row=i, column=1, value=name)
+        S.guard_formula(data_ws.cell(row=i, column=1, value=name))
         data_ws.cell(row=i, column=2, value=val)
     monthly = _monthly_ships(ships, today)
     data_ws.cell(row=15, column=1, value="月份")
     data_ws.cell(row=15, column=2, value="发货单数")
     data_ws.cell(row=15, column=3, value="准时率%")
     for i, (m, n, rate) in enumerate(monthly, start=16):
-        data_ws.cell(row=i, column=1, value=m)
+        S.guard_formula(data_ws.cell(row=i, column=1, value=m))
         data_ws.cell(row=i, column=2, value=n)
         data_ws.cell(row=i, column=3, value=rate if rate is not None else 0)
 
@@ -357,11 +357,13 @@ def build_report(projects: list[Project], ships: list[dict], root: Path,
     ]
     r = row
     for k1, v1 in notes:
-        ws7.cell(row=r, column=1, value=k1).font = S.font(10, True, S.PRIMARY)
+        S.guard_formula(ws7.cell(row=r, column=1, value=k1))
+        ws7.cell(row=r, column=1).font = S.font(10, True, S.PRIMARY)
         ws7.cell(row=r, column=1).fill = S.fill(S.LIGHT)
         ws7.cell(row=r, column=1).border = S.BORDER
         ws7.merge_cells(start_row=r, start_column=2, end_row=r, end_column=4)
         c = ws7.cell(row=r, column=2, value=v1)
+        S.guard_formula(c)
         c.font = S.font(9.5)
         c.alignment = S.left(True)
         c.border = S.BORDER

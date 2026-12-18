@@ -503,17 +503,23 @@ def main(argv: list[str] | None = None) -> int:
 
         def _remind_tick():
             """每 10 分钟看一次：到点且当天该时段没推过就推，三个时段各一条。"""
-            if not _settings.get("reminder_enabled", False):
-                return
             w = _remind_state.get("worker")
             if w is not None and w.isRunning():
-                return                      # 上一次还没发完，别叠线程
+                return                      # 上一次还没发完，别叠线程（也别在它读设置时 reload）
+            # 设置是另一份 AppSettings 实例：shell 里改完即落盘（set 同步 save），
+            # 这里每次 tick 前 reload 才能看到新开关/webhook；只读文件，
+            # 不会覆盖 shell 尚未保存的界面输入（那部分还没进 settings 对象）
+            _settings.reload()
+            if not _settings.get("reminder_enabled", False):
+                return
             w = Worker(reminders.push_due, root, _settings)
             _remind_state["worker"] = w
             w.start()
 
         QTimer.singleShot(15000, _remind_tick)
-        _remind_timer = QTimer(win)
+        # 定时器挂在 app 上：外观切换会重建窗口并销毁旧窗，挂旧窗会跟着一起没，
+        # 之后提醒/更新检查就再也不跑了
+        _remind_timer = QTimer(app)
         _remind_timer.setInterval(10 * 60 * 1000)
         _remind_timer.timeout.connect(_remind_tick)
         _remind_timer.start()
@@ -525,9 +531,15 @@ def main(argv: list[str] | None = None) -> int:
     # 自动更新：启动 8 秒后检查一次；之后每 30 分钟醒一次，由设置的间隔决定是否真去查
     try:
         QTimer.singleShot(8000, win.auto_check_update)
-        _upd_timer = QTimer(win)
+        _upd_timer = QTimer(app)             # 同上：不能挂在会被重建销毁的窗口上
+
+        def _update_tick():
+            cur = holder.get("win")          # 每次取当前窗口，外观切换后仍查新窗
+            if cur is not None:
+                cur.auto_check_update()
+
         _upd_timer.setInterval(30 * 60 * 1000)
-        _upd_timer.timeout.connect(win.auto_check_update)
+        _upd_timer.timeout.connect(_update_tick)
         _upd_timer.start()
         holder["update_timer"] = _upd_timer
     except Exception as exc:      # noqa: BLE001  更新检查失败不影响使用

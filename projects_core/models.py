@@ -14,6 +14,20 @@ PROJECT_STATUSES = ["在研", "样件", "已认可", "量产", "暂停", "已取
 KEY_MILESTONES = ["FOT", "OTS", "PPAP", "SOP"]
 
 
+def _text(value) -> str:
+    """标量转文本；列表/字典等非标量按空处理，不能 str() 成垃圾文本存回去。"""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    return ""
+
+
+def _list(value) -> list:
+    """清单字段只认 list/tuple；字符串/字典不能被逐字/逐键拆开当清单。"""
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
 @dataclass
 class Part:
     part_no: str = ""      # 零件号（全局唯一）
@@ -27,11 +41,11 @@ class Part:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Part":
-        return cls(part_no=str(d.get("part_no", "") or ""),
-                   part_name=str(d.get("part_name", "") or ""),
-                   part_size=str(d.get("part_size", "") or ""),
-                   material=str(d.get("material", "") or ""),
-                   mold=str(d.get("mold", "") or ""))
+        return cls(part_no=_text(d.get("part_no")),
+                   part_name=_text(d.get("part_name")),
+                   part_size=_text(d.get("part_size")),
+                   material=_text(d.get("material")),
+                   mold=_text(d.get("mold")))
 
 
 @dataclass
@@ -47,11 +61,11 @@ class Milestone:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Milestone":
-        return cls(name=str(d.get("name", "") or d.get("node", "") or ""),
-                   date=str(d.get("date", "") or ""),
-                   note=str(d.get("note", "") or ""),
+        return cls(name=_text(d.get("name")) or _text(d.get("node")),
+                   date=_text(d.get("date")),
+                   note=_text(d.get("note")),
                    done=_truthy(d.get("done", False)),
-                   deliverables=str(d.get("deliverables", "") or ""))
+                   deliverables=_text(d.get("deliverables")))
 
 
 @dataclass
@@ -69,10 +83,10 @@ class NoteItem:
 
     @classmethod
     def from_dict(cls, d: dict) -> "NoteItem":
-        return cls(date=str(d.get("date", "") or ""),
-                   text=str(d.get("text", "") or ""),
-                   images=[str(x) for x in (d.get("images") or []) if str(x).strip()],
-                   updated_at=str(d.get("updated_at", "") or ""))
+        return cls(date=_text(d.get("date")),
+                   text=_text(d.get("text")),
+                   images=[_text(x) for x in _list(d.get("images")) if _text(x).strip()],
+                   updated_at=_text(d.get("updated_at")))
 
 
 def _truthy(v) -> bool:
@@ -143,8 +157,11 @@ class Project:
 
     @classmethod
     def from_meta(cls, folder_rel_path: str, meta: dict) -> "Project":
+        if not isinstance(meta, dict):
+            meta = {}
+
         def s(key: str) -> str:
-            return str(meta.get(key, "") or "").strip()
+            return _text(meta.get(key)).strip()
 
         raw_status = s("status")
         return cls(
@@ -153,14 +170,14 @@ class Project:
             status=raw_status or "未登记",
             customer=s("customer"), start_date=s("start_date"),
             keywords=s("keywords"), notes=s("notes"),
-            folder_rel_path=folder_rel_path,
-            parts=[Part.from_dict(x) for x in (meta.get("parts") or []) if isinstance(x, dict)],
-            milestones=[Milestone.from_dict(x) for x in (meta.get("milestones") or []) if isinstance(x, dict)],
-            note_items=[NoteItem.from_dict(x) for x in (meta.get("note_items") or []) if isinstance(x, dict)],
+            folder_rel_path=_text(folder_rel_path) or _text(meta.get("folder_rel_path")),
+            parts=[Part.from_dict(x) for x in _list(meta.get("parts")) if isinstance(x, dict)],
+            milestones=[Milestone.from_dict(x) for x in _list(meta.get("milestones")) if isinstance(x, dict)],
+            note_items=[NoteItem.from_dict(x) for x in _list(meta.get("note_items")) if isinstance(x, dict)],
             mold_supplier=s("mold_supplier"), mold_po=s("mold_po"),
             mold_isr=s("mold_isr"), mold_cbd=s("mold_cbd"),
-            mold_fee_ratios=[str(x).strip() for x in (meta.get("mold_fee_ratios") or [])
-                             if str(x).strip()],
+            mold_fee_ratios=[_text(x).strip() for x in _list(meta.get("mold_fee_ratios"))
+                             if _text(x).strip()],
             annual_qty=s("annual_qty"), contact=s("contact"),
         )
 

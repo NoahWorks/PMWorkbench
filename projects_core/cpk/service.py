@@ -15,7 +15,7 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
-from .engine import MIN_NORMAL_POINTS, CpkEngine, Spec
+from .engine import MAX_DECIMALS, MIN_NORMAL_POINTS, CpkEngine, Spec
 
 MAX_POINTS = 125
 #: 单行腔号数上限（超过就没有实际意义，且会静默生成上千份报告）
@@ -148,8 +148,20 @@ def validate(items: list[dict]) -> str | None:
         if nominal not in (None, "") and _f(nominal) is None:
             return f"第 {i} 行「{name}」：正常值「{nominal}」不是数字"
         decimals = it.get("decimals")
-        if decimals not in (None, "") and _f(decimals) is None:
-            return f"第 {i} 行「{name}」：小数位「{decimals}」不是数字"
+        if decimals not in (None, ""):
+            dv, derr = _parse_int(decimals)
+            if derr or dv is None:
+                return f"第 {i} 行「{name}」：小数位{derr or '不是整数'}"
+            if not 0 <= dv <= MAX_DECIMALS:
+                return (f"第 {i} 行「{name}」：小数位需在 0~{MAX_DECIMALS} 之间"
+                        f"（当前 {decimals}）")
+        diamond = str(it.get("diamond") or "").strip().lower()
+        if diamond and diamond not in ("black", "white"):
+            return (f"第 {i} 行「{name}」：菱形「{it.get('diamond')}」无效，"
+                    "只能填 black（黑菱形）或 white（白菱形）")
+        report = str(it.get("report") or "").strip().upper()
+        if report and report not in ("CPK", "PPK"):
+            return f"第 {i} 行「{name}」：报表类型「{it.get('report')}」无效，只能是 CPK 或 PPK"
         if has_data and any(_f(v) is None for v in data):
             return (f"第 {i} 行「{name}」：实测数据包含无效数值，"
                     "请只填写有限数字（不能为 NaN 或 Inf）")
@@ -221,8 +233,10 @@ def expand(payload: dict) -> list[Job]:
     """payload = {base: {part_no, part_desc, date, diamond}, cavity, items: [...]}"""
     items = payload.get("items") or []
     base = payload.get("base") or {}
-    cav0, _e = _parse_int(payload.get("cavity") or 1)
-    cavity = max(1, cav0 or 1)
+    cav0, _e = _parse_int(payload.get("cavity") if payload.get("cavity") not in (None, "") else 1)
+    if _e or not cav0 or cav0 < 1:
+        raise ValueError(f"腔号数「{payload.get('cavity')}」无效，需填正整数")
+    cavity = cav0
     part_nos = [x.strip() for x in re.split(r"[,，;；\s]+", str(base.get("part_no") or "")) if x.strip()] or [""]
 
     # 球头腔号（Linkrod 专用）：一根连杆两个球头，各自所在腔号。
@@ -230,38 +244,56 @@ def expand(payload: dict) -> list[Job]:
     # 两个球头同腔（AA）时用序号 1、2 区分。
     # 每个球头一组腔号：4 腔模具时两个球头各占两个腔（如 A=1,2 / B=3,4）
     ball_groups: list[list[int]] = []
-    for key in ("ball_a", "ball_b"):
+    for key, label in (("ball_a", "球头 A"), ("ball_b", "球头 B")):
         raw = str(base.get(key) or "").strip()
+        if not raw:
+            continue
         cavs: list[int] = []
         for token in re.split(r"[,，;；\s]+", raw):
             if not token:
                 continue
-            try:
-                v = int(float(token))
-            except ValueError:
-                continue
-            if v >= 1:
-                cavs.append(v)
+            v, err = _parse_int(token)
+            if err or v is None or v < 1:
+                # 球头数据写错必须报错，不能静默丢掉一个球头/腔号还照常出报告
+                raise ValueError(f"{label}腔号「{token}」无效，需填正整数（如 1,2）")
+            cavs.append(v)
         if cavs:
             ball_groups.append(cavs)
 
     jobs: list[Job] = []
     for it in items:
         pns = [str(it["part_no"]).strip()] if it.get("part_no") else part_nos
-        cav_v, _e1 = _parse_int(it.get("cavity") or cavity)
-        cav_n = max(1, cav_v or 1)
-        cps_v, _e2 = _parse_int(it.get("copies") or 1)
-        copies = max(1, cps_v or 1)
+        cav_v, _e1 = _parse_int(it.get("cavity") if it.get("cavity") not in (None, "") else cavity)
+        if _e1 or not cav_v or not 1 <= cav_v <= MAX_CAVITY:
+            raise ValueError(f"腔号数「{it.get('cavity')}」无效，需在 1~{MAX_CAVITY} 之间")
+        cav_n = cav_v
+        cps_v, _e2 = _parse_int(it.get("copies") if it.get("copies") not in (None, "") else 1)
+        if _e2 or not cps_v or not 1 <= cps_v <= MAX_COPIES:
+            raise ValueError(f"份数「{it.get('copies')}」无效，需在 1~{MAX_COPIES} 之间")
+        copies = cps_v
+        diamond = str(it.get("diamond") or base.get("diamond") or "black").strip().lower()
+        if diamond not in ("black", "white"):
+            raise ValueError(f"菱形「{it.get('diamond') or base.get('diamond')}」无效，"
+                             "只能填 black（黑菱形）或 white（白菱形）")
         # 零件描述 / 图号 / 版本 / 单位只认本行：不同零件各有各的，
         # 从 base（第一行）继承会把 Leadframe 的图号印到 Cover 的报告上
         common = dict(desc=it.get("part_desc") or "",
                       date=it.get("date") or base.get("date") or "",
-                      diamond=it.get("diamond") or base.get("diamond") or "black",
+                      diamond=diamond,
                       drawing=it.get("drawing") or "",
                       rev=it.get("rev") or "",
                       unit=it.get("unit") or "mm")
 
         if ball_groups:
+            if len(pns) > 2:
+                raise ValueError(f"球头模式最多对应两个零件号，当前 {len(pns)} 个，"
+                                 "多出的零件号不能静默丢弃，请分批生成")
+            if len(pns) == 2 and len(ball_groups) < 2:
+                raise ValueError("球头模式填了两个零件号时，球头 A、球头 B 腔号都要填写，"
+                                 "否则第二个零件号会被丢弃")
+            if copies > 1:
+                raise ValueError("球头模式每腔只生成一份报告，份数只能为 1"
+                                 f"（当前 {copies}），多出的份数不能静默丢弃")
             # 球头与零件号一一对应：两个零件号时 A 对第一个、B 对第二个；
             # 只有一个零件号时两个球头都归它。每个腔号出一份报告。
             if len(pns) >= 2:
@@ -342,7 +374,8 @@ def file_tag(job: Job) -> str:
 
 
 def safe_part(part_no: str) -> str:
-    return re.sub(r'[\\/:*?"<>|\r\n]', "_", str(part_no or ""))[:40]
+    out = re.sub(r'[\\/:*?"<>|\r\n]', "_", str(part_no or ""))[:40]
+    return "" if out.strip(". ") == "" else out   # "." / ".." 不能当目录名穿越
 
 
 def unique_path(path: Path) -> Path:
@@ -368,10 +401,11 @@ def run(payload: dict, engine: CpkEngine, workdir: Path, *,
     其余份数不受影响。
     生成的文件落在 workdir / <零件号>/ 下（文件名已含腔号 / 份数后缀并去重），由调用方归档。
     """
-    jobs = expand(payload)
+    # 先校验后展开：校验失败时不能已经展开（更不能已写出文件）
     err = validate(payload.get("items") or [])
     if err:
         raise ValueError(err)
+    jobs = expand(payload)
     if only is not None:
         cav, cp = only
         picked = [j for j in jobs if j.cavity == cav and j.copy == cp]
@@ -467,9 +501,9 @@ def _dec_int(v):
     """小数位必须是整数：界面/Excel 里常是 2.0 这种浮点，
     直接传给 np.round 会报 TypeError: 'float' object cannot be interpreted as an integer。"""
     f = _f(v)
-    if f is None or f < 0:
+    if f is None:
         return None
-    return int(round(f))
+    return max(0, min(MAX_DECIMALS, int(round(f))))   # 范围限定，防超大/负数
 
 
 def _err_text(exc: BaseException) -> str:
