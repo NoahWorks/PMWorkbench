@@ -13,7 +13,16 @@ import re
 import zipfile
 from pathlib import Path
 
+_XML_ILLEGAL = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')  # XML 不接受的控制字符
 CELL_RE = re.compile(r'<c\b[^>]*?/>|<c\b[^>]*?>.*?</c>', re.S)
+
+
+class Formula(str):
+    """显式标记的模板公式（如 =COUNT(...)）。
+
+    只有用 Formula 包装的字符串才写成公式单元格；普通字符串一律按文本
+    （inlineStr）写入——用户填的零件号/特性名以 =、+、-、@ 开头也不会
+    被 Excel 当公式执行。"""
 
 
 def col_to_idx(col: str) -> int:
@@ -28,11 +37,13 @@ def _make_cell(coord: str, value, style_attr: str = "") -> str:
     """value: None -> 空单元格；str -> inlineStr；数值 -> <v>"""
     if value is None:
         return f'<c r="{coord}"{style_attr}/>'
-    if isinstance(value, str) and value.startswith('='):
-        f = (value[1:].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+    if isinstance(value, Formula):
+        text = _XML_ILLEGAL.sub('', str(value))
+        f = ((text[1:] if text.startswith('=') else text)
+             .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
         return f'<c r="{coord}"{style_attr}><f>{f}</f></c>'
     if isinstance(value, str):
-        esc = (value.replace("&", "&amp;").replace("<", "&lt;")
+        esc = (_XML_ILLEGAL.sub('', value).replace("&", "&amp;").replace("<", "&lt;")
                    .replace(">", "&gt;").replace('"', "&quot;"))
         return f'<c r="{coord}"{style_attr} t="inlineStr"><is><t xml:space="preserve">{esc}</t></is></c>'
     if isinstance(value, bool):

@@ -53,6 +53,14 @@ SAMPLE_ROWS = [
     ['P-1002', '从连杆', 'DRW_P1002_001', 'A.01', 'mm', '2026.01.01', 'black', 2, '总成中心距', 'CMM', 'PPK', '', 10.05, 9.95, 100, 1, '', ''],
 ]
 
+def _guard_cell(cell):
+    """防公式注入：用户文本以 =、+、-、@ 等开头时强制按文本保存。"""
+    v = cell.value
+    if isinstance(v, str) and v.lstrip(" \t\r\n")[:1] in ("=", "+", "-", "@", "|", "%"):
+        cell.data_type = "s"
+        cell.quotePrefix = True
+
+
 HDR_FILL = PatternFill('solid', fgColor='1F3A52')
 HDR_FONT = Font(color='FFFFFF', bold=True, size=10)
 REQ_FONT = Font(color='FFD08A', bold=True, size=10)
@@ -102,6 +110,10 @@ def build_template(path: Path, rows: list[dict] | None = None) -> Path:
         data = SAMPLE_ROWS
     for r in data:
         ws.append(r)
+    for row in ws.iter_rows(min_row=hdr_row + 1, max_row=hdr_row + len(data),
+                            max_col=len(HEADERS)):
+        for c in row:
+            _guard_cell(c)      # 申请单回写用户文本，不能变成公式
 
     for row in ws.iter_rows(min_row=hdr_row + 1, max_row=hdr_row + max(len(data), 4) + 40,
                             max_col=len(HEADERS)):
@@ -291,6 +303,15 @@ def parse_workbook(path: Path) -> dict:
         diamond = _txt(get(r, '菱形')).lower()
         if diamond in ('black', 'white'):
             it['diamond'] = diamond
+        elif diamond:
+            warnings.append(f'第 {r} 行菱形「{diamond}」无效，已按 black（黑菱形）处理')
+        dec_raw = get(r, '小数位')
+        if dec_raw not in (None, ''):
+            dec = it['decimals']
+            if dec is None:
+                warnings.append(f'第 {r} 行小数位「{dec_raw}」不是数字，已按自动处理')
+            elif dec != int(dec) or not 0 <= dec <= 10:
+                warnings.append(f'第 {r} 行小数位「{dec_raw}」需为 0~10 的整数，生成时会报错')
         cavity = _num(get(r, '腔号数'))
         if cavity is not None:
             it['cavity'] = cavity

@@ -51,26 +51,29 @@ def collect_files(folder: Path) -> list[FileEntry]:
     stack = [folder]
     while stack:
         current = stack.pop()
-        with os.scandir(current) as it:
-            for entry in it:
-                try:
-                    if entry.is_dir(follow_symlinks=False):
-                        stack.append(Path(entry.path))
-                        continue
-                    if not entry.is_file():
-                        continue
-                    st = entry.stat()
-                except OSError:
-                    continue                # 扫描过程中被移走、或无权读取的条目，跳过
-                path = Path(entry.path)
-                rel = path.relative_to(folder).as_posix()
-                cat_folder, code = category_of(rel)
-                entries.append(FileEntry(
-                    rel_path=rel,
-                    filename=entry.name,
-                    size=st.st_size,
-                    mtime=datetime.fromtimestamp(st.st_mtime).astimezone().isoformat(timespec="seconds"),
-                    category=code, folder=cat_folder))
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                            continue
+                        if not entry.is_file():
+                            continue
+                        st = entry.stat()
+                    except OSError:
+                        continue                # 扫描过程中被移走、或无权读取的条目，跳过
+                    path = Path(entry.path)
+                    rel = path.relative_to(folder).as_posix()
+                    cat_folder, code = category_of(rel)
+                    entries.append(FileEntry(
+                        rel_path=rel,
+                        filename=entry.name,
+                        size=st.st_size,
+                        mtime=datetime.fromtimestamp(st.st_mtime).astimezone().isoformat(timespec="seconds"),
+                        category=code, folder=cat_folder))
+        except OSError:
+            continue                # 目录无权限/已消失：跳过该目录，不中断全扫描
     entries.sort(key=lambda e: e.rel_path)
     return entries
 

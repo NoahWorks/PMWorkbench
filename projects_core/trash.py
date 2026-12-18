@@ -60,11 +60,27 @@ def _reason(exc: BaseException) -> str:
     return "写入失败"
 
 
+def _inside(root: Path, rel) -> Path | None:
+    """把相对路径解析到 root 内；越界（../、绝对路径、符号链接跳出）返回 None。
+
+    附带文件路径来自备注图片等数据字段，内容可能被改坏，不能据此把
+    数据目录之外的文件搬进回收站、或把附件写到数据目录之外。
+    """
+    rel = str(rel or "").replace("\\", "/").strip()
+    if not rel or rel.startswith("/") or ":" in rel.split("/")[0]:
+        return None
+    base = Path(root).resolve()
+    cand = (base / rel).resolve()
+    return cand if cand == base or base in cand.parents else None
+
+
 def _undo_files(root: Path, folder: Path, moved: list) -> None:
     """把已经搬进回收站的文件放回原路径（put 失败 / rollback 时用）。"""
     for rel, rel_in in moved:
-        src = folder / rel_in
-        dst = root / rel
+        src = _inside(folder, rel_in)
+        dst = _inside(root, rel)
+        if src is None or dst is None:
+            continue
         try:
             dst.parent.mkdir(parents=True, exist_ok=True)
             if src.is_file():
@@ -93,7 +109,10 @@ def put(root, kind: str, title: str, data, files=(), by: str = "") -> dict:
         lost = []
         for rel in files:
             rel = str(rel).replace("\\", "/")
-            src = root / rel
+            src = _inside(root, rel)
+            if src is None:
+                lost.append(rel)        # 路径越界：不搬，记入未搬走清单
+                continue
             if not src.is_file():
                 continue
             dst = folder / "files" / f"{len(moved):02d}-{src.name}"
@@ -129,7 +148,12 @@ def rollback(root, meta) -> None:
 
 
 def _with_file_index(root: Path, data):
-    """给项目条目补一份文件索引快照（projects.db 里 files 表的该项目的行）。"""
+    """给项目条目补一份文件索引快照（projects.db 里 files 表的该项目的行）。
+
+    同时补 folder_rel_path 与 created_at：调用方传的 to_meta 里没有这两项，
+    不补的话恢复后项目文件夹锚点丢失；created_at 还是恢复重试时
+    识别「上次已恢复的那条」的依据，避免误认领内容相同的其他项目。
+    """
     if not isinstance(data, dict):
         return data
     pid = data.get("id")
@@ -141,6 +165,9 @@ def _with_file_index(root: Path, data):
     try:
         conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
         try:
+            proj = conn.execute(
+                "SELECT folder_rel_path, created_at FROM projects WHERE id = ?",
+                (int(pid),)).fetchone()
             rows = conn.execute(
                 "SELECT rel_path, filename, size, mtime, category, folder "
                 "FROM files WHERE project_id = ?", (int(pid),)).fetchall()
@@ -149,6 +176,11 @@ def _with_file_index(root: Path, data):
     except (sqlite3.Error, OSError, ValueError, TypeError):
         return data
     out = dict(data)
+    if proj is not None:
+        if proj[0] and not out.get("folder_rel_path"):
+            out["folder_rel_path"] = proj[0]
+        if proj[1] and not out.get("created_at"):
+            out["created_at"] = proj[1]
     out[FILE_INDEX_KEY] = [dict(zip(("rel_path", "filename", "size", "mtime",
                                      "category", "folder"), r)) for r in rows]
     return out
@@ -167,10 +199,12 @@ def entries(root) -> list[dict]:
             meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
             if isinstance(meta, dict) and meta.get("kind"):
                 meta["_folder"] = str(folder)
+                if not meta.get("id"):
+                    meta["id"] = folder.name
                 out.append(meta)
         except (OSError, ValueError):
             continue
-    out.sort(key=lambda m: m.get("deleted_at", ""), reverse=True)
+    out.sort(key=lambda m: str(m.get("deleted_at") or ""), reverse=True)
     return out
 
 
@@ -199,7 +233,7 @@ def restore_files(root, files) -> list[str]:
 
     前一次已经复制成功的附件按内容识别，重试时直接复用，不再制造副本。
     """
-    root = Path(root)
+    root = Path(root).resolve()
     back = []
     for rel, src in files:
         src = Path(src)
@@ -207,7 +241,9 @@ def restore_files(root, files) -> list[str]:
         try:
             if not src.is_file():
                 raise FileNotFoundError("回收站中的附件不存在")
-            dst = root / rel
+            dst = _inside(root, rel)
+            if dst is None:
+                raise OSError("附件原路径不在数据目录内，已拦截")
             dst.parent.mkdir(parents=True, exist_ok=True)
             if dst.exists() and not (dst.is_file() and filecmp.cmp(src, dst, shallow=False)):
                 base, n = dst, 1
@@ -258,8 +294,15 @@ def _restore_ship(root, data, files):
     from .shipping import ShipStore
     store = ShipStore(root / "发货台账.json")
     d = store.load()
-    item = dict(data)
-    used = {o.get("id") for o in d["items"]}
+    item = dict(data or {})
+    # 上次恢复已落盘、只是回收站条目没删掉时重试：同 id 且内容完全一致
+    # 说明就是那一条，不要再复制一份改名记录出来。
+    if item.get("id") and any(
+            o.get("id") == item["id"]
+            and all(o.get(k) == v for k, v in item.items())
+            for o in d["items"] if isinstance(o, dict)):
+        return
+    used = {o.get("id") for o in d["items"] if isinstance(o, dict)}
     if item.get("id") in used:
         base, n = item.get("id", "SHP"), 1
         while f"{base}-R{n}" in used:
@@ -292,33 +335,55 @@ def _restore_project(root, data, files):
     restore_files(root, files)
     db = ProjectDatabase(root)
     try:
-        p = Project.from_meta("", data)
+        folder = data.get("folder_rel_path")
+        p = Project.from_meta(folder if isinstance(folder, str) else "", data)
+        p.created_at = data.get("created_at") if isinstance(data.get("created_at"), str) else ""
         existing = db.get_project(old_id) if old_id is not None else None
-        # 上次可能在项目落库后、文件索引写完前中断。按完整内容识别这次已恢复的项目，
-        # 包括原编号已被其他项目占用而自动分配新编号的情况，重试不能再新建一条。
-        prior = existing if existing is not None and existing.to_meta == p.to_meta else None
-        if prior is None:
-            prior = next((x for x in db.list_projects() if x.to_meta == p.to_meta), None)
+
+        def _same(x) -> bool:
+            # 内容 + 文件夹锚点都一致才算同一项目；status 空值与「未登记」等价
+            a, b = dict(x.to_meta), dict(p.to_meta)
+            a["status"] = a.get("status") or "未登记"
+            b["status"] = b.get("status") or "未登记"
+            return a == b and (x.folder_rel_path or "") == (p.folder_rel_path or "")
+
+        # 上次可能在项目落库后、文件索引写完前中断，重试不能再新建一条；
+        # 但认领条件必须够窄：只认「原编号且内容一致」，或「内容一致且
+        # created_at 一致」（原编号被占、已分配新编号的情况，恢复时保留了
+        # 原 created_at）。仅内容相同就认领会把另一个同内容项目误认成恢复
+        # 结果，接着 replace_files 还会覆盖它的文件索引。
+        prior = None
+        if existing is not None and _same(existing) and (
+                not p.created_at or existing.created_at == p.created_at):
+            prior = existing
+        elif p.created_at:
+            prior = next((x for x in db.list_projects()
+                          if x.id != old_id and _same(x)
+                          and x.created_at == p.created_at), None)
         if prior is not None:
             p = prior
         else:
             p.id = old_id if old_id is not None and existing is None else None
             p = db.upsert_project(p)
         entries = []
-        for row in index:
+        for row in index if isinstance(index, list) else []:
             if not isinstance(row, dict) or not row.get("rel_path"):
                 continue
+            try:
+                size = int(row.get("size") or 0)
+            except (TypeError, ValueError):
+                size = 0
             entries.append(FileEntry(
                 rel_path=str(row.get("rel_path") or ""),
                 filename=str(row.get("filename") or ""),
-                size=int(row.get("size") or 0),
+                size=size,
                 mtime=str(row.get("mtime") or ""),
                 category=str(row.get("category") or ""),
                 folder=str(row.get("folder") or "")))
         if not entries and (p.folder_rel_path or "").strip():
             from .scanner import collect_files
-            folder = Path(root) / p.folder_rel_path
-            if folder.is_dir():
+            folder = _inside(Path(root), p.folder_rel_path)
+            if folder is not None and folder.is_dir():
                 entries = collect_files(folder)
         if entries:
             db.replace_files(p.id, entries)
@@ -371,10 +436,22 @@ def _restore_image(root, data, files):
 
 
 def _restore_todo(root, data, files):
-    from .todos import ManualTodo, TodoStore
+    from .todos import ManualTodo, TodoStore, _as_bool, _as_int, _as_text
     store = TodoStore(root)
-    store.items.append(ManualTodo(**{k: v for k, v in dict(data).items()
-                                     if k in ManualTodo.__dataclass_fields__}))
+    data = dict(data or {})
+    tid = _as_text(data.get("id")).strip()
+    # 上次恢复已落盘时重试、或原条目其实还没删掉：同 id 已存在就不再复制一份
+    if tid and any(t.id == tid for t in store.items):
+        return
+    store.items.append(ManualTodo(
+        id=tid or uuid.uuid4().hex,
+        project_id=_as_int(data.get("project_id")),
+        project_name=_as_text(data.get("project_name")),
+        part_no=_as_text(data.get("part_no")),
+        text=_as_text(data.get("text")),
+        due=_as_text(data.get("due")).strip(),
+        done=_as_bool(data.get("done")),
+        created=_as_text(data.get("created"))))
     store.save()
 
 

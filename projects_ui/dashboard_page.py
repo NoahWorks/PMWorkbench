@@ -104,6 +104,7 @@ class DayDialog(QDialog):
         lay.setSpacing(8)
 
         head = QLabel(f"{day:%Y 年 %m 月 %d 日}　·　{title}")
+        head.setTextFormat(Qt.TextFormat.PlainText)   # 标题含零件名等用户文本，不能当 HTML
         head.setStyleSheet("font-size: 14px; font-weight: 600; border: none;")
         lay.addWidget(head)
 
@@ -170,10 +171,12 @@ class DayDialog(QDialog):
         col = QVBoxLayout()
         col.setSpacing(1)
         t = QLabel(text)
+        t.setTextFormat(Qt.TextFormat.PlainText)   # 待办/事项文本含 <...> 时按原文显示
         t.setWordWrap(True)
         col.addWidget(t)
         if sub:
             m = QLabel(sub)
+            m.setTextFormat(Qt.TextFormat.PlainText)
             m.setStyleSheet(f"color: {C['text_faint']}; font-size: 12px; border: none;")
             col.addWidget(m)
         h.addLayout(col, 1)
@@ -210,6 +213,7 @@ class TodoDialog(QDialog):
                  pool_errors: list[str] | None = None):
         super().__init__(parent)
         self.archiver = archiver
+        self.new_project_id = None      # 弹窗内新建过项目时记下 id，取消待办也要通知刷新
         self.parts_pool = list(parts_pool or [])
         self.pool_errors = list(pool_errors or [])
         self.parts_of: dict[int | None, list[str]] = {}
@@ -675,14 +679,18 @@ class DashboardPage(QWidget):
         dlg = TodoDialog(self._project_choices(), parent=self,
                          archiver=Archiver(self.db, self.root),
                          parts_pool=pool, pool_errors=errors)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+        accepted = dlg.exec() == QDialog.DialogCode.Accepted
+        # 弹窗里新建的项目已经落盘：即使用户随后取消添加待办，项目库也要刷新，
+        # 否则切过去看不到新项目（shell 收到信号后 bump 版本号并刷新项目页）
+        if getattr(dlg, "new_project_id", None):
+            self.projects_changed.emit()
+            self.refresh(force=True)
+        if not accepted:
             return
         pid, pname, text, due, part_no = dlg.values()
         self.todos.add(text, project_id=pid, project_name=pname if pid else "",
                        due=due, part_no=part_no)
         self.refresh(force=True)
-        if getattr(dlg, "new_project_id", None):
-            self.projects_changed.emit()
 
     def _show_day(self, payload):
         """点时间线上的日期点：列出当天该零件的全部事项与待办。"""

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from html import escape
 
 import shutil
 import tempfile
@@ -85,6 +86,7 @@ class ShippingPage(QWidget):
         self.settings: AppSettings | None = None
         self.soffice: str | None = None
         self._dn_thread = None
+        self._dn_running = False
         self._disposed = False
 
         layout = QVBoxLayout(self)
@@ -201,6 +203,7 @@ class ShippingPage(QWidget):
         left = QVBoxLayout()
         left.setSpacing(4)
         self.d_title = QLabel("选择发货记录以查看详情")
+        self.d_title.setTextFormat(Qt.TextFormat.PlainText)   # 项目名是用户数据，不能按富文本解析
         self.d_title.setStyleSheet("font-size: 14px; font-weight: 600; border: none;")
         left.addWidget(self.d_title)
         self.d_fields = QLabel("")
@@ -436,7 +439,7 @@ class ShippingPage(QWidget):
             kpi_text += f'　·　待签收 <b style="color:{C["warn"]}">{s["await_recv"]}</b>'
         rate, counted = self._ontime_rate(data["items"])
         if rate is not None:
-            color = C["ok"] if rate >= 90 else (C["warn"] if rate >= 75 else C["danger"])
+            color = C["success"] if rate >= 90 else (C["warn"] if rate >= 75 else C["danger"])
             kpi_text += (f'　·　准时率 <b style="color:{color}">{rate}%</b>'
                          f'<span style="color:{C["text_sub"]}">（近 12 个月 {counted} 单）</span>')
         self.kpi.setText(kpi_text)
@@ -541,7 +544,13 @@ class ShippingPage(QWidget):
 
     def _show_detail(self, r: dict | None):
         """把选中的发货记录填进详情面板；无记录时清空并禁用按钮。"""
+        prev_id = self.current["id"] if self.current else None
         self.current = r
+        if (r["id"] if r else None) != prev_id:
+            # 收货单客户是单次填写项、没有按记录记忆：切换/清空记录必须重置，
+            # 否则上一条填的客户名会被写到下一条的收货单表头
+            self.customer_edit.clear()
+        self.btn_dn.setEnabled(r is not None and not self._dn_running)
         self.btn_edit.setEnabled(r is not None)
         self.btn_delete.setEnabled(r is not None)
         self.d_items.setRowCount(0)
@@ -569,7 +578,8 @@ class ShippingPage(QWidget):
         ]
         lines = []
         for g in groups:
-            items = [f'<span style="color:{C["text_faint"]}">{k}</span> {v}'
+            # 字段值是用户数据，拼进富文本前必须转义，含 < > & 时不能被当标签吃掉
+            items = [f'<span style="color:{C["text_faint"]}">{escape(k)}</span> {escape(str(v))}'
                      for k, v in g if v not in ("", "—")]
             if items:
                 lines.append(f'<span style="color:{C["text_faint"]}"> · </span>'.join(items))
@@ -599,9 +609,9 @@ class ShippingPage(QWidget):
                 ch = "；".join(
                     f'{LABELS.get(c["field"], c["field"])}：{c.get("from") or "空"} → {c.get("to") or "空"}'
                     for c in e["changes"])
-                lines.append(f'<span style="color:{C["text_faint"]}">{ts}</span>　{ch}')
+                lines.append(f'<span style="color:{C["text_faint"]}">{escape(ts)}</span>　{escape(ch)}')
             else:
-                lines.append(f'<span style="color:{C["text_faint"]}">{ts}</span>　{act}')
+                lines.append(f'<span style="color:{C["text_faint"]}">{escape(ts)}</span>　{escape(act)}')
         self.d_history.setText("<br>".join(lines))
 
     def focus_ship(self, ship_id: str):
@@ -701,6 +711,7 @@ class ShippingPage(QWidget):
         customer = self.customer_edit.text().strip()
         keep = bool(self.settings.get("cpk_keep_xlsx", True))
         work = Path(tempfile.mkdtemp(prefix="pmwb_dn_"))
+        self._dn_running = True
         self.btn_dn.setEnabled(False)
         self.btn_dn.setText("生成中…")
         self._dn_thread = Worker(render, ship, self.archiver.delivery_template, work, self.soffice,
@@ -712,12 +723,13 @@ class ShippingPage(QWidget):
         self._dn_thread.start()
 
     def _delivery_note_done(self, out, err):
+        self._dn_running = False
         if self._disposed or not alive(self):    # 窗口已销毁或已收尾：什么都不碰
             return
         ctx = getattr(self, "_dn_ctx", None) or {}
         ship = ctx.get("ship") or {}
         work = ctx.get("work") or Path(tempfile.gettempdir())
-        self.btn_dn.setEnabled(True)
+        self.btn_dn.setEnabled(self.current is not None)
         self.btn_dn.setText("收货单 PDF")
         if err is not None:
             shutil.rmtree(work, ignore_errors=True)
@@ -816,8 +828,7 @@ class ShippingPage(QWidget):
             return
         if Msg.ask(self, "导出成功",
                    f"已导出 {len(rows)} 票到：\n{path}\n\n是否打开？", yes="打开", no="稍后"):
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).parent)))
-        self._set_stat(f"已导出合并 PDF：{len(rows)} 票")
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path))))
 
     def _export(self):
         default = export_dir() / f"发货台账_{date.today():%Y%m%d}.xlsx"

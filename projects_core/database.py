@@ -66,9 +66,9 @@ FTS_FIELDS = ["project_no", "name", "code", "customer", "plant", "oem", "status"
 _FTS_VERSION = 2  # FTS 列结构版本；变化时自动重建 FTS 表
 #: 零件号查重索引的结构版本；变化时从 projects.parts 重建
 #: 迁移整体版本号。改表结构 / 索引重建逻辑时加一，否则老库不会再跑迁移。
-_DATA_VERSION = "3"
+_DATA_VERSION = "4"
 
-_PART_INDEX_VERSION = "1"
+_PART_INDEX_VERSION = "2"
 
 
 def _notes_text(p) -> str:
@@ -130,7 +130,7 @@ class ProjectDatabase:
             "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
         self.conn.execute(
             "CREATE VIRTUAL TABLE IF NOT EXISTS file_fts USING fts5(filename)")
-        # 零件号查重索引：只存小写零件号与所属项目，批量导入时不再逐条解析全部项目的
+        # 零件号查重索引：只存 casefold 后的零件号与所属项目，批量导入时不再逐条解析全部项目的
         # parts JSON（原来每次查重都要把整库解析一遍，数量一多就是平方级开销）
         self.conn.execute(
             "CREATE TABLE IF NOT EXISTS part_index ("
@@ -285,13 +285,18 @@ class ProjectDatabase:
             row = self.conn.execute(
                 "SELECT id, created_at FROM projects WHERE id = ?", (p.id,)).fetchone()
         values = [getattr(p, c) or "" for c in _SCALAR_COLS]
+        folder = getattr(p, "folder_rel_path", "") or ""
+        p.parts = list(p.parts or [])
+        p.milestones = list(p.milestones or [])
         parts_json = json.dumps([x.to_dict() for x in p.parts], ensure_ascii=False)
         ms_json = json.dumps([x.to_dict() for x in p.milestones], ensure_ascii=False)
         fee_json = json.dumps([str(x) for x in (p.mold_fee_ratios or [])], ensure_ascii=False)
         notes_json = json.dumps([x.to_dict() for x in (p.note_items or [])], ensure_ascii=False)
         # 这一行的某个清单字段读出来格式不对（见 _row_to_project）：读的时候只能按空处理，
         # 但写回时如果它仍是空的，就原样保留数据库里的原文，避免一次无关的保存把原内容覆盖掉。
-        broken = self._broken.get(p.id, {})
+        # 损坏原文只对「更新已存在的行」有效：新建（哪怕指定了编号）是新项目，
+        # 不能把同编号旧项目留下的损坏原文写到它身上（删除后编号被复用时尤其如此）。
+        broken = self._broken.get(p.id, {}) if row else {}
         if not p.parts and "parts" in broken:
             parts_json = broken["parts"]
         if not p.milestones and "milestones" in broken:
@@ -305,8 +310,8 @@ class ProjectDatabase:
             sets = ", ".join(f"{c}=?" for c in _SCALAR_COLS)
             self.conn.execute(
                 f"UPDATE projects SET {sets}, parts=?, milestones=?, mold_fee_ratios=?, "
-                f"note_items=?, updated_at=? WHERE id=?",
-                (*values, parts_json, ms_json, fee_json, notes_json, ts, p.id))
+                f"note_items=?, folder_rel_path=?, updated_at=? WHERE id=?",
+                (*values, parts_json, ms_json, fee_json, notes_json, folder, ts, p.id))
         elif p.id:
             # 指定编号的新建：上面按 id 查不到，说明编号还没被占用
             placeholders = ", ".join("?" * (len(_SCALAR_COLS) + 8))
@@ -315,16 +320,26 @@ class ProjectDatabase:
                 f"mold_fee_ratios, note_items, folder_rel_path, created_at, updated_at) "
                 f"VALUES ({placeholders})",
                 (p.id, *values, parts_json, ms_json, fee_json, notes_json,
-                 p.folder_rel_path, ts, ts))
-            created = ts
+                 folder, getattr(p, "created_at", "") or ts, ts))
+            created = getattr(p, "created_at", "") or ts
         else:
             placeholders = ", ".join("?" * (len(_SCALAR_COLS) + 7))
             cur = self.conn.execute(
                 f"INSERT INTO projects ({', '.join(_SCALAR_COLS)}, parts, milestones, "
                 f"mold_fee_ratios, note_items, folder_rel_path, created_at, updated_at) VALUES ({placeholders})",
-                (*values, parts_json, ms_json, fee_json, notes_json, p.folder_rel_path, ts, ts))
-            p.id, created = cur.lastrowid, ts
+                (*values, parts_json, ms_json, fee_json, notes_json, folder,
+                 getattr(p, "created_at", "") or ts, ts))
+            p.id, created = cur.lastrowid, getattr(p, "created_at", "") or ts
         p.created_at, p.updated_at = created, ts
+        if p.id in self._broken:
+            written = {"parts": parts_json, "milestones": ms_json,
+                       "mold_fee_ratios": fee_json, "note_items": notes_json}
+            keep = {k: v for k, v in self._broken[p.id].items()
+                    if written.get(k) == v}
+            if keep:
+                self._broken[p.id] = keep
+            else:
+                del self._broken[p.id]
         self._write_fts(p)
         self._write_part_index(p.id, parts_json)
         self.conn.commit()
@@ -349,11 +364,13 @@ class ProjectDatabase:
         meta["project_no"] = ""          # 编号是唯一标识：副本让用户自己填
         meta["code"] = ""
         meta["status"] = "未登记"
-        new = Project.from_meta(src.folder_rel_path, meta)
+        new = Project.from_meta("", meta)
         new.id = None
+        new.created_at = ""
         return self.upsert_project(new)
 
     def delete_project(self, project_id: int) -> None:
+        self._broken.pop(project_id, None)
         self.conn.execute("DELETE FROM project_fts WHERE rowid = ?", (project_id,))
         self.conn.execute("DELETE FROM part_index WHERE project_id = ?", (project_id,))
         self.conn.execute(
@@ -385,7 +402,7 @@ class ProjectDatabase:
         for x in parts:
             if not isinstance(x, dict):
                 continue
-            no = str(x.get("part_no") or "").strip().lower()
+            no = str(x.get("part_no") or "").strip().casefold()
             if no:
                 self.conn.execute(
                     "INSERT OR IGNORE INTO part_index (part_no, project_id) VALUES (?, ?)",
@@ -393,7 +410,7 @@ class ProjectDatabase:
 
     def find_part_owner(self, part_no: str, exclude_id: int | None = None) -> Project | None:
         """零件号全局唯一：返回已占用该零件号的项目（走索引，一次查询）。"""
-        key = (part_no or "").strip().lower()
+        key = str(part_no or "").strip().casefold()
         if not key:
             return None
         sql = "SELECT project_id FROM part_index WHERE part_no = ?"
@@ -410,32 +427,54 @@ class ProjectDatabase:
 
     def _mark_broken(self, row, column: str) -> None:
         """记下某个项目里格式不对的字段原文；写回时如果它仍为空就原样保留。"""
+        if self._broken.get(row["id"], {}).get(column) == row[column]:
+            return                      # 同一原文已记过，不要每次列表刷新都重复提示
         self._broken.setdefault(row["id"], {})[column] = row[column]
         label = {"parts": "零件清单", "milestones": "开发节点", "mold_fee_ratios": "模具费用比例",
                  "note_items": "备注"}.get(column, column)
         notify(f"项目「{row['name']}」的{label}内容格式不正确，读取时按空处理；"
                f"原内容仍保留在数据库中，未被覆盖")
 
+    def _load_list(self, row, column: str) -> list:
+        """解析清单字段。顶层不是数组（对象/字符串/数字）同样按损坏隔离：
+        读取时按空处理并记下原文，写回时保留原文，不能悄悄清空。
+        解析成功则清掉旧标记（外部已修复时旧原文不能再复活）。"""
+        try:
+            data = json.loads(row[column] or "[]")
+        except (json.JSONDecodeError, TypeError):
+            self._mark_broken(row, column)
+            return []
+        if not isinstance(data, list):
+            self._mark_broken(row, column)
+            return []
+        marks = self._broken.get(row["id"])
+        if marks and column in marks:
+            del marks[column]
+            if not marks:
+                del self._broken[row["id"]]
+        return data
+
     def _row_to_project(self, row: sqlite3.Row, with_stats: bool = True) -> Project:
         """数据库行转 Project 对象，零件和节点一并装配。"""
         try:
-            parts = [Part.from_dict(x) for x in json.loads(row["parts"] or "[]") if isinstance(x, dict)]
-        except (json.JSONDecodeError, TypeError):
+            parts = [Part.from_dict(x) for x in self._load_list(row, "parts")
+                     if isinstance(x, dict)]
+        except (TypeError, ValueError, AttributeError):
             parts = []
             self._mark_broken(row, "parts")
         try:
-            ms = [Milestone.from_dict(x) for x in json.loads(row["milestones"] or "[]") if isinstance(x, dict)]
-        except (json.JSONDecodeError, TypeError):
+            ms = [Milestone.from_dict(x) for x in self._load_list(row, "milestones")
+                  if isinstance(x, dict)]
+        except (TypeError, ValueError, AttributeError):
             ms = []
             self._mark_broken(row, "milestones")
+        fees = [str(x) for x in self._load_list(row, "mold_fee_ratios")
+                if isinstance(x, (str, int, float)) and not isinstance(x, bool)
+                and str(x).strip()]
         try:
-            fees = [str(x) for x in json.loads(row["mold_fee_ratios"] or "[]") if str(x).strip()]
-        except (json.JSONDecodeError, TypeError, KeyError, IndexError):
-            fees = []
-            self._mark_broken(row, "mold_fee_ratios")
-        try:
-            notes = [NoteItem.from_dict(x) for x in json.loads(row["note_items"] or "[]") if isinstance(x, dict)]
-        except (json.JSONDecodeError, TypeError, KeyError, IndexError):
+            notes = [NoteItem.from_dict(x) for x in self._load_list(row, "note_items")
+                     if isinstance(x, dict)]
+        except (TypeError, ValueError, AttributeError, KeyError, IndexError):
             notes = []
             self._mark_broken(row, "note_items")
         n, size = 0, 0
@@ -446,8 +485,8 @@ class ProjectDatabase:
             n, size = stats["n"], stats["s"]
         return Project(
             id=row["id"], **{c: (row[c] or "") for c in _SCALAR_COLS},
-            folder_rel_path=row["folder_rel_path"],
-            created_at=row["created_at"], updated_at=row["updated_at"],
+            folder_rel_path=row["folder_rel_path"] or "",
+            created_at=row["created_at"] or "", updated_at=row["updated_at"] or "",
             parts=parts, milestones=ms, mold_fee_ratios=fees, note_items=notes,
             file_count=n, total_size=size)
 

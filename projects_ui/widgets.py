@@ -172,8 +172,9 @@ class DateInput(QLineEdit):
             pass
         lay.addWidget(cal)
         row = QHBoxLayout()
+        cleared = []          # 点了「清空」：关窗后不能再把日历选中的日期填回来
         btn_clear = QPushButton("清空", dlg)
-        btn_clear.clicked.connect(lambda: (self.setText(""), dlg.accept()))
+        btn_clear.clicked.connect(lambda: (cleared.append(True), dlg.accept()))
         row.addWidget(btn_clear)
         row.addStretch(1)
         btn_ok = QPushButton("确定", dlg)
@@ -182,7 +183,8 @@ class DateInput(QLineEdit):
         row.addWidget(btn_ok)
         lay.addLayout(row)
         if dlg.exec():
-            self.setText(cal.selectedDate().toString("yyyy-MM-dd"))
+            # 清空与选日期共用 accept() 关闭：靠 cleared 区分，否则清空后又被填回
+            self.setText("" if cleared else cal.selectedDate().toString("yyyy-MM-dd"))
         self.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def resizeEvent(self, ev):
@@ -213,6 +215,7 @@ class EmptyState(QWidget):
         ic.setFont(f)
         lay.addWidget(ic)
         t = QLabel(title)
+        t.setTextFormat(Qt.TextFormat.PlainText)
         t.setAlignment(Qt.AlignmentFlag.AlignCenter)
         tf = t.font()
         tf.setPointSize(max(11, tf.pointSize() + 2))
@@ -221,6 +224,7 @@ class EmptyState(QWidget):
         lay.addWidget(t)
         if hint:
             h = QLabel(hint)
+            h.setTextFormat(Qt.TextFormat.PlainText)
             h.setAlignment(Qt.AlignmentFlag.AlignCenter)
             h.setWordWrap(True)
             h.setStyleSheet(f"color: {C['text_sub']};")
@@ -281,6 +285,7 @@ class Badge(QLabel):
 
     def set_status(self, status: str):
         fg, bg = status_colors(status)
+        self.setTextFormat(Qt.TextFormat.PlainText)   # 状态是用户数据，不能按富文本解析
         self.setText(status or "未登记")
         self.setStyleSheet(f"""
             background: {bg}; color: {fg};
@@ -317,6 +322,7 @@ def table_empty_hint(table, text: str) -> QLabel:
     lab = getattr(table, "_empty_hint", None)
     if lab is None:
         lab = QLabel("", table.viewport())
+        lab.setTextFormat(Qt.TextFormat.PlainText)
         lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lab.setStyleSheet(f"color: {C['text_faint']}; font-size: 13px; background: transparent;")
         lab.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -421,6 +427,7 @@ def fit_height(lab: QLabel) -> QLabel:
 
 def _sub_label(text: str, wrap: bool = False) -> QLabel:
     lab = QLabel(text)
+    lab.setTextFormat(Qt.TextFormat.PlainText)   # 含用户字段，避免 <b> 等被当标签
     lab.setStyleSheet(f"font-size: 12px; color: {C['text_sub']}; border: none;")
     if wrap:
         # 换行的标签不能锁高：锁了就不会随宽度增高，长零件号会被裁掉一半
@@ -535,6 +542,7 @@ def _meta_line(project, with_code_label: bool = False) -> str:
 
 def _section_title(text: str) -> QLabel:
     lab = QLabel(text)
+    lab.setTextFormat(Qt.TextFormat.PlainText)   # 标题后会拼零件号等用户字段
     lab.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {C['text_sub']}; border: none;"
                       "padding-top: 4px;")
     return lab
@@ -559,6 +567,7 @@ class HiddenColsBar(QWidget):
         lay.setContentsMargins(0, 0, 0, 8)
         lay.setSpacing(8)
         self.label = QLabel("")
+        self.label.setTextFormat(Qt.TextFormat.PlainText)
         self.label.setStyleSheet(f"font-size: 12px; color: {C['text_sub']}; border: none;")
         self.label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         lay.addWidget(self.label, 1)
@@ -637,8 +646,9 @@ class ProjectCard(QWidget):
             names = "、".join(hits.samples[:3])
             more = f" 等 {hits.count} 个" if hits.count > 3 else ""
             hit = QLabel(f"命中文件：{names}{more}")
+            hit.setTextFormat(Qt.TextFormat.PlainText)   # 文件名是用户数据
             hit.setStyleSheet(f"font-size: 12px; color: {C['accent']}; border: none;")
-            hit.setToolTip("、".join(hits.samples))
+            hit.setToolTip(html.escape("、".join(hits.samples)))   # 提示框也会解析富文本
             left.addWidget(fit_height(hit))
         layout.addLayout(left, 1)
 
@@ -780,6 +790,7 @@ class NoteRow(QWidget):
         elif len(text) > 70:
             text = text[:70] + "…"
         lab = QLabel(text)
+        lab.setTextFormat(Qt.TextFormat.PlainText)   # 备注正文是用户数据
         lab.setStyleSheet(f"font-size: 13px; color: {C['text']};")
         h.addWidget(lab, 1)
         if item.images:
@@ -831,6 +842,7 @@ class DetailPanel(QFrame):
 
         head = QHBoxLayout()
         self.name_label = QLabel("请在左侧选择项目")
+        self.name_label.setTextFormat(Qt.TextFormat.PlainText)   # 项目名是用户数据
         self.name_label.setStyleSheet("font-size: 17px; font-weight: 600; border: none;")
         self.name_label.setWordWrap(True)
         self.badge = Badge("")
@@ -993,6 +1005,15 @@ class DetailPanel(QFrame):
         self._fee_timer.setInterval(600)
         self._fee_timer.timeout.connect(self._emit_fee)
         self._fee_loading = False
+        # 已发出但保存方还没确认落库的输入：(类别, 项目 id) -> (项目, 载荷副本)。
+        # 保存失败时靠它保留待保存状态，flush / 切走 / 定时重试都能再发；
+        # 保存方成功后调 mark_saved() 清掉。切到别的项目也不丢（载荷按项目存）。
+        self._pending: dict[tuple[str, int], tuple] = {}
+        self._flushing = False       # 保存失败弹窗期间定时器可能再触发，避免嵌套重试
+        self._retry_timer = QTimer(self)
+        self._retry_timer.setSingleShot(True)
+        self._retry_timer.setInterval(15000)
+        self._retry_timer.timeout.connect(self.flush)
         self.notes.textChanged.connect(self._on_notes_typed)
         # 备注占满底部剩余空间：页面最下方那块空白本身就用来随手记录
 
@@ -1013,14 +1034,52 @@ class DetailPanel(QFrame):
         """清空详情，回到「在左侧选择一个项目查看详情」的空态。"""
         # 清空之前先把还没落库的输入（备注、模具费用比例）写掉：
         # 任何会重建详情面板的入口都必须先落库，否则输入框里的内容会被静默清空。
+        # 保存失败的载荷留在 _pending 里定时重试，但界面上不能残留上一项目的内容。
         self.flush()
+        self._notes_timer.stop()
+        self._fee_timer.stop()
         self.project = None
+        self.root = None
         self.part_status = {}
+        self._status_labs = {}
+        self.name_label.setText("请在左侧选择项目")
+        self.badge.set_status("")
+        self.meta.setText("")
+        self.mold.setText("")
         clear_layout(self.parts_grid)
-        if self.ms_host.layout() is not None:
-            clear_layout(self.ms_host.layout())
-        self.show_srm(None)
+        clear_layout(self.ms_layout)
+        clear_layout(self.srm_layout)
+        self.srm_title.setText("Valeo 门户进度")
+        clear_layout(self.att_list)
+        clear_layout(self.fee_layout)
+        clear_layout(self.keywords_row)
+        clear_layout(self.note_hist)
+        clear_layout(self.note_img)
+        self.note_hist_host.setVisible(False)
+        self.note_img_host.setVisible(False)
+        self._notes_loading = True
+        self.notes.setPlainText("")
+        self._notes_loading = False
+        self._notes_sent = ("", ())
         self._set_body_visible(False)
+
+    # ---------- 自动保存的待确认登记 ----------
+    def _pend(self, kind: str, project, payload) -> None:
+        """发出保存信号前登记待保存载荷；保存方确认成功后由 mark_saved 清掉。"""
+        if project is not None and project.id is not None:
+            # 载荷复制一份：之后用户继续编辑不会改掉这份待重试的内容
+            self._pending[(kind, project.id)] = (project, list(payload))
+            self._retry_timer.start()
+
+    def mark_saved(self, kind: str, project_id) -> None:
+        """保存方确认落库（或项目已不存在、无从保存）时清掉待保存登记。"""
+        self._pending.pop((kind, project_id), None)
+        if not self._pending:
+            self._retry_timer.stop()
+
+    def _is_pending(self, kind: str) -> bool:
+        return (self.project is not None
+                and (kind, self.project.id) in self._pending)
 
     def set_part_status(self, mapping: dict[str, str]) -> None:
         """外部按门户数据填入零件状态映射；与当前一致时不重绘。
@@ -1128,8 +1187,10 @@ class DetailPanel(QFrame):
         # 与面板自己记住的值比对：一致说明没有未落库的改动，不发信号。
         # 不能拿数据库去比（面板不碰数据库），也不宜无条件发：重建面板时输入框是空的，
         # 无条件发会把库里刚保存的比例覆盖成空。保存方仍以数据库里的最新值为准。
-        if vals == list(self.project.mold_fee_ratios):
+        # 上次保存失败（待确认）时即使数值与面板记住的一致也要重发，否则永远不再重试
+        if vals == list(self.project.mold_fee_ratios) and not self._is_pending("fee"):
             return
+        self._pend("fee", self.project, vals)
         self.fee_changed.emit(self.project, vals)
 
     def _fee_add(self):
@@ -1150,7 +1211,9 @@ class DetailPanel(QFrame):
         self._rebuild_fee(vals or [""])
         # 不要在这里改 project：外部保存前会比对 project 与传入值，先改就被当成「没变化」而不落库
         if self.project is not None:
-            self.fee_changed.emit(self.project, [v for v in vals if v])
+            kept = [v for v in vals if v]
+            self._pend("fee", self.project, kept)
+            self.fee_changed.emit(self.project, kept)
 
     # ---------- 备注（按天分条） ----------
     def _today_item(self, create: bool = False):
@@ -1175,6 +1238,7 @@ class DetailPanel(QFrame):
             project.note_items = [NoteItem(date=day, text=project.notes, images=[],
                                            updated_at=project.updated_at or "")]
             project.notes = ""
+            self._pend("notes", project, project.note_items)
             self.notes_changed.emit(project, project.note_items)
 
         clear_layout(self.note_hist)
@@ -1195,7 +1259,8 @@ class DetailPanel(QFrame):
         self.notes.setPlainText(cur.text if cur else "")
         self._notes_loading = False
         self._refresh_note_imgs()
-        # 刚填进去的内容就是「已落库」的内容：之后 flush 时不必再写一次
+        # 刚填进去的内容默认按「已落库」处理，flush 时不必再写一次；
+        # 但若这份内容还在待确认（上次保存失败），_emit_notes 会凭 _pending 重发
         self._notes_sent = (self.notes.toPlainText(),
                             tuple(cur.images) if cur else ())
 
@@ -1278,7 +1343,9 @@ class DetailPanel(QFrame):
     def _note_edited(self, item) -> None:
         if self.project is None:
             return
+        self.flush_notes()           # 先把今天输入框里还没落库的内容并入，避免重填时被覆盖
         self._fill_notes(self.project)
+        self._pend("notes", self.project, self.project.note_items)
         self.notes_changed.emit(self.project, self.project.note_items)
 
     def _delete_note_item(self, item) -> None:
@@ -1289,8 +1356,10 @@ class DetailPanel(QFrame):
             trash_put(self.root, "note",
                       f"{self.project.name} · {item.date}", item.to_dict(),
                       files=[rel for rel in item.images if rel], by="备注删除")
+        self.flush_notes()           # 同上：今天的未落库输入不能被重填覆盖
         self.project.note_items = [n for n in self.project.note_items if n is not item]
         self._fill_notes(self.project)
+        self._pend("notes", self.project, self.project.note_items)
         self.notes_changed.emit(self.project, self.project.note_items)
 
     def _emit_notes(self):
@@ -1305,13 +1374,16 @@ class DetailPanel(QFrame):
         cur = self._today_item()
         imgs = list(cur.images) if cur else []
         sig = (text, tuple(imgs))
-        if sig == self._notes_sent:
+        # 上次发出后保存失败（待确认）时，即使内容没变也要重发，否则输入就丢了
+        if sig == self._notes_sent and not self._is_pending("notes"):
             return
         self._notes_sent = sig
         if not text.strip() and not imgs:
             if cur is not None:
                 self.project.note_items = [n for n in self.project.note_items if n is not cur]
-                self.notes_changed.emit(self.project, self.project.note_items)
+            # 今天为空也要发：待重试的可能是历史备注的编辑/删除
+            self._pend("notes", self.project, self.project.note_items)
+            self.notes_changed.emit(self.project, self.project.note_items)
             return
         if cur is None:
             cur = NoteItem(date=date.today().isoformat(), text="", images=[], updated_at="")
@@ -1319,6 +1391,7 @@ class DetailPanel(QFrame):
         cur.text = text
         cur.updated_at = datetime.now().strftime("%Y-%m-%d %H:%M")
         self.project.note_items.sort(key=lambda n: n.date)
+        self._pend("notes", self.project, self.project.note_items)
         self.notes_changed.emit(self.project, self.project.note_items)
 
     def flush_notes(self):
@@ -1339,17 +1412,33 @@ class DetailPanel(QFrame):
         关窗、切换项目、重建详情面板之前都必须调用：重建会用库里的内容覆盖输入框，
         没落库的输入会被静默清空（实测：输入备注后 600ms 内勾选开发节点，备注丢失）。
         """
-        if not alive(self):
+        if not alive(self) or self._flushing:
             return
-        self.flush_notes()
-        self._fee_timer.stop()
-        self._emit_fee()
+        self._flushing = True
+        try:
+            # 先重试已切走项目的待保存载荷（当前项目的由下面两个 _emit 重发最新内容）
+            cur_id = self.project.id if self.project is not None else None
+            for (kind, pid), (proj, payload) in list(self._pending.items()):
+                if pid == cur_id:
+                    continue
+                if kind == "notes":
+                    self.notes_changed.emit(proj, list(payload))
+                else:
+                    self.fee_changed.emit(proj, list(payload))
+            self.flush_notes()
+            self._fee_timer.stop()
+            self._emit_fee()
+        finally:
+            self._flushing = False
+            if self._pending:        # 还没落库：排下一次定时重试
+                self._retry_timer.start()
 
     def _set_body_visible(self, on: bool) -> None:
         self._empty_hint.setVisible(not on)
         for w in (self.name_label, self.meta, self.parts_title, self.parts_box,
                   self.srm_title, self.srm_box, self.ms_title, self.ms_host,
-                  self.mold, self.fee_head, self.fee_host, self.notes_title,
+                  self.mold, self.att_head, self.att_list_host,
+                  self.fee_head, self.fee_host, self.notes_title,
                   self.note_hist_host, self.note_today_lab, self.notes, self.note_img_host,
                   self.btn_note_img, self.note_hint, self.badge):
             w.setVisible(on)
@@ -1363,6 +1452,15 @@ class DetailPanel(QFrame):
             # （库里已经是新值，界面却回退），与「显示内容与库里一致」相背。
             project.note_items = self.project.note_items
             project.mold_fee_ratios = list(self.project.mold_fee_ratios)
+        # 该项目有保存失败待重试的内容时，以待保存载荷为准显示，
+        # 否则切回来看到的是库里的旧值，用户再编辑会把未落库的输入覆盖掉
+        for kind in ("notes", "fee"):
+            pend = self._pending.get((kind, project.id))
+            if pend is not None:
+                if kind == "notes":
+                    project.note_items = list(pend[1])
+                else:
+                    project.mold_fee_ratios = list(pend[1])
         self.project = project
         self._set_body_visible(True)
         self.root = root
@@ -1408,7 +1506,7 @@ class DetailPanel(QFrame):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setStyleSheet(
                 f"text-align: left; border: none; color: {C['accent']}; font-size: 12px;")
-            btn.setToolTip(str(path))
+            btn.setToolTip(html.escape(str(path)))
             btn.clicked.connect(lambda _=False, p=path: self._att_open(p))
             row.addWidget(btn, 1)
             x = QPushButton("移除")
@@ -1613,10 +1711,13 @@ class DetailPanel(QFrame):
         for part in project.parts:
             def bind(lab, col, min_w, r=row, span=1, p=part):
                 lab.setObjectName("partCell")
-                lab.setCursor(Qt.CursorShape.PointingHandCursor)
+                # 零件表只读：可选中复制；编辑改双击，单击按下就弹窗会没法选字
+                lab.setTextFormat(Qt.TextFormat.PlainText)
+                lab.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                lab.setCursor(Qt.CursorShape.IBeamCursor)
                 if min_w:
                     lab.setMinimumWidth(min_w)
-                lab.mousePressEvent = (
+                lab.mouseDoubleClickEvent = (
                     lambda _e, p=p: self.part_edit_requested.emit(p))
                 self.parts_grid.addWidget(lab, r, col, 1, span, Qt.AlignmentFlag.AlignTop)
 
@@ -1704,6 +1805,7 @@ class DetailPanel(QFrame):
     @staticmethod
     def _style_status(lab: QLabel, st: str) -> None:
         """按成熟度给状态标签上色（IS 绿 / OTS 紫 / 无记录灰）。"""
+        lab.setTextFormat(Qt.TextFormat.PlainText)
         lab.setText(st or "—")
         if st:
             fg, bg = status_colors(st)
@@ -1722,7 +1824,7 @@ class DetailPanel(QFrame):
         if part.part_size:
             text = f"{text}　{part.part_size}"
         lab = QLabel(text)
-        lab.setToolTip("点击修改名称、尺寸、材料、模具信息")
+        lab.setToolTip("双击修改名称、尺寸、材料、模具信息")
         lab.setStyleSheet(
             f"font-size: 13px; border: none; color: "
             f"{C['text'] if part.part_name else C['text_faint']};")
@@ -1746,7 +1848,7 @@ class DetailPanel(QFrame):
             lab.setToolTip("双击零件行可填写")
         lab.setWordWrap(True)
         if text and text_width(str(text)) > 14:      # 短内容整格都看得见，不必再弹提示
-            lab.setToolTip(str(text))
+            lab.setToolTip(html.escape(str(text)))   # 提示框也会解析富文本
         lab.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         return lab
 
@@ -1764,23 +1866,26 @@ class DetailPanel(QFrame):
             self.ms_layout.addWidget(self._milestone_row(project, idx, m))
 
         # 模具 PO 记编号（老数据存的是「有」，没有编号，原样显示）；认可时间有才显示
+        # 这一行含 <span> 富文本，用户字段必须转义，否则 <b> 等会被当标签
         mold = []
         if project.mold_supplier:
-            mold.append(f"模具供应商：{project.mold_supplier.replace(chr(10), ' / ')}")
+            mold.append("模具供应商："
+                        + html.escape(project.mold_supplier.replace(chr(10), " / ")))
         if project.mold_po == "有":
             mold.append("模具 PO：已下单")
         elif project.mold_po:
-            mold.append(f"模具 PO：{project.mold_po}")
+            mold.append(f"模具 PO：{html.escape(project.mold_po)}")
         else:
             # 未下单是立项阶段的常态，不是异常：用普通文字，红色只留给真正要处理的问题
             mold.append(f'<span style="color:{C["text_faint"]}">模具 PO：未下单</span>')
         if project.mold_isr:
-            mold.append(f"认可时间：{project.mold_isr}")
+            mold.append(f"认可时间：{html.escape(project.mold_isr)}")
         self.mold.setText("　　".join(mold) if mold else "")
 
         clear_layout(self.keywords_row)
         for kw in (project.keywords or "").split():
             chip = QLabel(kw)
+            chip.setTextFormat(Qt.TextFormat.PlainText)
             chip.setStyleSheet(f"""
                 background: {C['accent_soft']}; color: {C['accent']};
                 border-radius: 9px; padding: 2px 10px; font-size: 12px; border: none;
@@ -1827,7 +1932,7 @@ class DetailPanel(QFrame):
         tail = f'<span style="color:{C["danger"]}">未完成 {summary["open_total"]} 项</span>'
         if summary.get("next_plan"):
             tail += (f'　<span style="color:{C["text_sub"]}">下一步计划完成</span> '
-                     f'<b>{summary["next_plan"]}</b>')
+                     f'<b>{html.escape(str(summary["next_plan"]))}</b>')
         l2 = QLabel(tail)
         l2.setStyleSheet("font-size: 12px; border: none;")
         self.srm_layout.addWidget(l2)
@@ -1838,9 +1943,10 @@ class DetailPanel(QFrame):
             name = html.escape(str(it["name"]))
             line = QLabel(f'<span style="color:{C["text_faint"]}">{html.escape(str(it["stage"]))}</span>　'
                           f'{name}　'
-                          f'<span style="color:{C["danger"]}">{it["plan"] or "—"}</span>')
+                          f'<span style="color:{C["danger"]}">'
+                          f'{html.escape(str(it["plan"] or "—"))}</span>')
             line.setStyleSheet("font-size: 12px; border: none;")
-            line.setToolTip(it["name"])
+            line.setToolTip(html.escape(str(it["name"])))
             self.srm_layout.addWidget(line)
         if len(pending) > 3:
             more = QLabel(f'另有 {len(pending) - 3} 项未完成，详见「Valeo 门户」')
@@ -1862,6 +1968,7 @@ class DetailPanel(QFrame):
 
         def label(text, width=0):
             lab = QLabel(text)
+            lab.setTextFormat(Qt.TextFormat.PlainText)   # 日期/备注是用户数据
             lab.setStyleSheet("font-size: 13px; border: none;")
             if width:
                 lab.setFixedWidth(width)

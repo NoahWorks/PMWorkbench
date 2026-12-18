@@ -116,7 +116,14 @@ def build_dashboard(projects: list[Project], ships: list[dict],
         for dt, m in sorted(nodes, key=lambda x: (x[0], x[1].done)):
             key_names = tuple(a for k, v in KEY_ALIASES.items() if k in m.name.upper() or
                               any(x in m.name.lower() for x in v) for a in v)
-            sig = (dt, key_names or (m.name,))
+            # 签名收紧：别名之外还要比对去掉别名后的残差，避免「送样评审」
+            # 与「送样确认」这类同含别名、实为不同节点被误去重；
+            # 纯别名写法（FOT / 首次送样）残差同为空，仍能去重。
+            residual = m.name.lower()
+            for alias in sorted(key_names, key=len, reverse=True):
+                residual = residual.replace(alias.lower(), "")
+            residual = re.sub(r"[\s\-_·/()（）:：]+", "", residual)
+            sig = (dt, key_names, residual) if key_names else (dt, (), residual)
             if sig in seen:
                 continue
             seen.add(sig)
@@ -184,9 +191,22 @@ def build_dashboard(projects: list[Project], ships: list[dict],
                                      p.id, p.display_name, due=dt.isoformat(),
                                      days_left=dl, level=_level(dl)))
 
-    # 发货 → 必办清单（未发出且计划日在窗口内或已逾期）
+    # 发货记录按 id 去重（无 id 的逐行保留）：重复记录不重复生成待办/KPI
+    deduped_ships, seen_ship_ids = [], set()
     for s in ships:
-        if s.get("status") == "shipped":
+        sid = str(s.get("id") or "").strip()
+        if sid:
+            if sid in seen_ship_ids:
+                continue
+            seen_ship_ids.add(sid)
+        deduped_ships.append(s)
+
+    # 发货 → 必办清单（未发出且计划日在窗口内或已逾期；已取消/已归档不算）
+    for s in deduped_ships:
+        status = str(s.get("status") or "").strip().lower()
+        if status in ("shipped", "cancelled", "canceled", "archived",
+                      "已发出", "已取消", "取消", "已归档", "归档") \
+                or s.get("archived") or s.get("cancelled") or s.get("canceled"):
             continue
         plan = parse_date(s.get("plan_date"))
         if not plan:
@@ -205,10 +225,12 @@ def build_dashboard(projects: list[Project], ships: list[dict],
         "active": len(active),
         "overdue": sum(1 for c in active if c.overdue),
         "due14": sum(1 for c in active if c.days_left is not None and 0 <= c.days_left <= 14),
-        "milestones_open": sum(1 for m in dash.milestones if not m["done"] and m["days_left"] >= 0),
+        # 未完成里程碑含逾期（days_left<0），逾期未做更应计入
+        "milestones_open": sum(1 for m in dash.milestones if not m["done"]),
         "todo": len(todo),
         "todo_overdue": sum(1 for t in todo if t.level == "overdue"),
-        "ship_pending": sum(1 for s in ships if s.get("status") in ("planned", "ready", "delayed")),
+        "ship_pending": sum(1 for s in deduped_ships
+                            if s.get("status") in ("planned", "ready", "delayed")),
     }
     dash.milestones.sort(key=lambda m: (m["done"], m["plan_date"]))   # 未完成在前
     return dash

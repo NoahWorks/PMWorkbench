@@ -52,14 +52,15 @@ class QrView(QWidget):
 
     def paintEvent(self, ev):
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor(C["card"]))
+        # 固定白底黑码：深色主题下按主题色画会反色，扫码器识别不了
+        p.fillRect(self.rect(), QColor("#ffffff"))
         if not self._matrix:
             p.end()
             return
         n = len(self._matrix)
         cell = min(self.width(), self.height()) / n
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(C["text"]))
+        p.setBrush(QColor("#000000"))
         for y, row in enumerate(self._matrix):
             for x, v in enumerate(row):
                 if v:

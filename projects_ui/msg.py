@@ -84,6 +84,8 @@ class CardMessage(QDialog):
         # 正文：放在滚动区里。原来固定 380 宽、不限高，长文本（报错堆栈、批量失败明细）
         # 会把对话框撑出屏幕，底部按钮点不到。
         lab = QLabel(text)
+        # 正文常带用户文本/路径/报错：按纯文本显示，含 <...> 时不能被当 HTML 吞掉或排版
+        lab.setTextFormat(Qt.TextFormat.PlainText)
         lab.setWordWrap(True)
         lab.setMaximumWidth(MAX_TEXT_W)
         lab.setStyleSheet(f"font-size: 13px; color: {C['text']}; border: none;")
@@ -140,6 +142,7 @@ class CardMessage(QDialog):
 
     def _title_label(self, text: str) -> QLabel:
         lab = QLabel(text)
+        lab.setTextFormat(Qt.TextFormat.PlainText)
         lab.setStyleSheet(f"font-size: 14px; font-weight: 600; color: {C['text']};"
                           f" border: none;")
         return lab

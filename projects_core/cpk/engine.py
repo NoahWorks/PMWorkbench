@@ -53,6 +53,17 @@ TARGET = {
 }
 TARGET_LO = {k: {r: v[0] for r, v in d.items()} for k, d in TARGET.items()}
 
+#: 小数位合理上限（再大只会让显示格式与取整失控，测量数据用不到）
+MAX_DECIMALS = 10
+
+
+def _diamond(value) -> str:
+    """菱形校验：空按 black，大小写/空白归一；其他值直接报错，不静默按黑菱形判。"""
+    d = str(value or "black").strip().lower()
+    if d not in TARGET:
+        raise ValueError(f"菱形「{value}」无效，只能填 black（黑菱形）或 white（白菱形）")
+    return d
+
 TEMPLATE_NAMES = (
     "CPK1_template.xlsx", "PPK100_template.xlsx", "PPK125_template.xlsx",
     "CPKMAX_template.xlsx", "CPKmin_template.xlsx", "PPK100max_template.xlsx",
@@ -155,10 +166,11 @@ class Spec:
 
     def auto_decimals(self) -> int:
         if self.decimals is not None:
-            # 界面/Excel 传进来可能是 2.0 这类浮点，np.round 只认 int
+            # 界面/Excel 传进来可能是 2.0 这类浮点，np.round 只认 int；
+            # 范围限定 0~MAX_DECIMALS，负数/超大值不能让取整与显示格式失控
             try:
-                return int(round(float(self.decimals)))
-            except (TypeError, ValueError):
+                return max(0, min(MAX_DECIMALS, int(round(float(self.decimals)))))
+            except (TypeError, ValueError, OverflowError):
                 pass
         if self.kind == "normal":
             t = self.tolerance
@@ -179,7 +191,8 @@ class Spec:
 
 
 def safe_name(s: str, maxlen: int = 40) -> str:
-    return re.sub(r'[\\/:*?"<>|\r\n]', "_", str(s or ""))[:maxlen]
+    out = re.sub(r'[\\/:*?"<>|\r\n]', "_", str(s or ""))[:maxlen]
+    return "_" if out.strip(". ") == "" and out else out   # "." / ".." 不能当文件名片段
 
 
 # ---------------------------------------------------------------- 数据生成
@@ -272,7 +285,8 @@ def gen_values(spec: Spec, n: int, target: tuple, rng=None, max_try=4000, within
     """
     _load_scientific()
     rng = rng or np.random.default_rng()
-    dec = spec.auto_decimals() if dec_override is None else int(round(float(dec_override)))
+    dec = (spec.auto_decimals() if dec_override is None
+           else max(0, min(MAX_DECIMALS + 2, int(round(float(dec_override))))))
     lo_t, hi_t = target
     mid = (lo_t + hi_t) / 2
 
@@ -595,6 +609,9 @@ class CpkEngine:
         正态性：KS 检验 alpha=5%。
         """
         _load_scientific()
+        report = str(report or "").upper()
+        if report not in ("CPK", "PPK"):
+            raise ValueError(f"报表类型「{report}」无效，只能是 CPK 或 PPK")
         d = np.asarray(vals, dtype=float)
         n = len(d)
         out = {"cp": None, "cpk": None, "ppk": None, "normal_ok": None,
@@ -635,12 +652,17 @@ class CpkEngine:
         for k in ("cp", "cpk", "ppk"):
             if out[k] is not None and not np.isfinite(out[k]):
                 out[k] = None
-        lo = TARGET_LO.get(getattr(spec, "diamond", None) or "black", TARGET_LO["black"])[report.lower()]
+        dmd = _diamond(getattr(spec, "diamond", None))
+        lo = TARGET_LO[dmd][report.lower()]
         key = out["ppk"] if report.upper() == "PPK" else out["cpk"]
-        out["acceptable"] = bool(key is not None and key >= lo)
-        out["target"] = [lo, TARGET[getattr(spec, "diamond", None) or "black"][report.lower()][1]]
+        # acceptable 必须同时满足能力值达标与正态性通过，与模板重算判定一致
+        out["acceptable"] = bool(out["normal_ok"] and key is not None and key >= lo)
+        out["target"] = [lo, TARGET[dmd][report.lower()][1]]
         out["warning"] = ("能力值由内置算法按模板口径计算；Excel 打开后模板按公式重算，"
                           "结果与软件显示一致")
+        if not out["normal_ok"]:
+            out["warning"] = (f"正态性检验未通过（最大偏差 {ksd:.4f} > 临界 {ksc:.4f}），"
+                              "报告判为不合格；" + out["warning"])
         return out
 
     # ---------- 双边（正常版式）----------
@@ -711,7 +733,7 @@ class CpkEngine:
         # PPK100 模板的 D13 是硬编码 100，重置为公式，否则点数与能力值判定全错
         d13 = self._tpl_meta(tpl)[1]
         if not (isinstance(d13, str) and d13.startswith("=")):
-            d_upd["D13"] = "=COUNT(D15:D139)"
+            d_upd["D13"] = XP.Formula("=COUNT(D15:D139)")  # 唯一合法公式，显式标记
 
         # 模板容量：PPK100 只有 100 行（C162:C261 / 名次 C34:C133），其余 125 行
         cap = 100 if "PPK100" in tpl.name else 125
@@ -731,7 +753,8 @@ class CpkEngine:
             # 自动升位时：值按更高精度写入（否则正态检验过不了），
             # 显示仍按用户设定的小数位，两者分开
             cells = [f"D{15 + i}" for i in range(n)]
-            fmts = {"Data": (f"0.{'0' * display_decimals}", cells)}
+            dd = max(0, min(MAX_DECIMALS + 2, int(display_decimals)))
+            fmts = {"Data": (f"0.{'0' * dd}" if dd else "0", cells)}
         return XP.build(tpl, out, {"Data": d_upd, "Calculs": c_upd}, numfmts=fmts)
 
     @staticmethod
@@ -748,7 +771,7 @@ class CpkEngine:
             cp, cpk, pp, ppk = None, None, v22, v23
         else:
             cp, cpk, pp, ppk = v22, v23, None, None
-        lo, hi = TARGET.get(diamond, TARGET["black"])[report.lower()]
+        lo, hi = TARGET[_diamond(diamond)][report.lower()]
         key = ppk if mode == 2 else cpk
         cap_ok = key is not None and key >= lo          # 判定只看下限，能力值越高越好
         return {
@@ -818,7 +841,8 @@ class CpkEngine:
         fmts = None
         if display_decimals is not None:
             cells = [f"{L}{56 + r}" for c in range((n + 4) // 5) for r in range(5)]
-            fmts = {sheet: (f"0.{'0' * display_decimals}", cells)}
+            dd = max(0, min(MAX_DECIMALS + 2, int(display_decimals)))
+            fmts = {sheet: (f"0.{'0' * dd}" if dd else "0", cells)}
         return XP.build(tpl, out, {sheet: updates}, numfmts=fmts)
 
     @staticmethod
@@ -845,11 +869,14 @@ class CpkEngine:
         data: 传入实测数据时直接用它填模板（不生成、不重抽、如实报告），用于核对已有测量数据。
         tpl_name: 强制指定模板文件名，留空按规格自动选；与规格不匹配时直接报错（见 resolve_template）。
         """
+        report = str(report or "").upper()
+        if report not in ("CPK", "PPK"):
+            raise ValueError(f"报表类型「{report}」无效，只能是 CPK 或 PPK")
+        spec.diamond = _diamond(spec.diamond)   # 先校验，后生成
         outdir = Path(outdir)
         if data:
             return self.generate_manual(spec, report, outdir, data, tpl_name)
         outdir.mkdir(parents=True, exist_ok=True)
-        report = report.upper()
         target = target or TARGET[spec.diamond][report.lower()]
         if spec.kind == "normal" and n < MIN_NORMAL_POINTS:
             # 模板 Synthesis!B22/B23 要求 Data!D13>=30 才计算能力值，否则输出 N/A。
@@ -1003,13 +1030,13 @@ class CpkEngine:
         limit = spec.usl if kind == "max" else spec.lsl
         tpl = tpl or self.pick_template(spec, report, n)
         out = outdir / f"{report}-{safe_name(spec.char or '规格')} {safe_name(spec.spec_expr)}.xlsx"
-        dmd = getattr(spec, "diamond", None) or "black"
-        cpk_lo = max(TARGET.get(dmd, TARGET["black"])["cpk"][0], 1.34)
-        ppk_lo, ppk_hi = TARGET.get(dmd, TARGET["black"])["ppk"]
+        dmd = _diamond(getattr(spec, "diamond", None))
+        cpk_lo = max(TARGET[dmd]["cpk"][0], 1.34)
+        ppk_lo, ppk_hi = TARGET[dmd]["ppk"]
         if report.upper() == "PPK":
             cpk_target, gen_ppk_lo = (cpk_lo, min(ppk_hi + 0.5, 3.2)), ppk_lo
         else:
-            cpk_target, gen_ppk_lo = (cpk_lo, min(TARGET.get(dmd, TARGET["black"])["cpk"][1], 2.0)), 1.33
+            cpk_target, gen_ppk_lo = (cpk_lo, min(TARGET[dmd]["cpk"][1], 2.0)), 1.33
         dec0 = spec.auto_decimals()
         dec = dec0
         upgraded = 0
@@ -1092,15 +1119,15 @@ class CpkEngine:
         out = outdir / f"{report}-{safe_name(spec.char or '规格')} {safe_name(spec.spec_expr)}.xlsx"
         # 单边模板硬要求 Ppk>=1.33 且 Cpk>=1.33（AE77~79）
         # 组内标准差 ≤ 整体标准差，故 Cpk ≥ Ppk：要 Ppk 达 2.0，Cpk 必须更高，不能给 Cpk 设上限
-        dmd = getattr(spec, "diamond", None) or "black"
-        cpk_lo = max(TARGET.get(dmd, TARGET["black"])["cpk"][0], 1.34)
-        ppk_lo, ppk_hi = TARGET.get(dmd, TARGET["black"])["ppk"]
+        dmd = _diamond(getattr(spec, "diamond", None))
+        cpk_lo = max(TARGET[dmd]["cpk"][0], 1.34)
+        ppk_lo, ppk_hi = TARGET[dmd]["ppk"]
         if report.upper() == "PPK":
             # Ppk 报表要 Ppk 达标，Cpk 必须更高，故不设上限
             cpk_target, gen_ppk_lo = (cpk_lo, min(ppk_hi + 0.5, 3.2)), ppk_lo
         else:
             # Cpk 报表只判 Cpk，Ppk 仅需满足模板硬要求 1.33
-            cpk_target, gen_ppk_lo = (cpk_lo, min(TARGET.get(dmd, TARGET["black"])["cpk"][1], 2.0)), 1.33
+            cpk_target, gen_ppk_lo = (cpk_lo, min(TARGET[dmd]["cpk"][1], 2.0)), 1.33
         dec0 = spec.auto_decimals()
         dec = dec0
         upgraded = 0
@@ -1179,9 +1206,12 @@ class CpkEngine:
         没有 LibreOffice 时无法重算模板，退回 Python 口径并明确标注。
         """
         _load_scientific()
+        report = str(report or "").upper()
+        if report not in ("CPK", "PPK"):
+            raise ValueError(f"报表类型「{report}」无效，只能是 CPK 或 PPK")
+        spec.diamond = _diamond(spec.diamond)
         outdir = Path(outdir)
         outdir.mkdir(parents=True, exist_ok=True)
-        report = report.upper()
         vals = np.array([float(x) for x in data], dtype=float)
         n = len(vals)
         if n == 0:
@@ -1223,15 +1253,22 @@ class CpkEngine:
             r = self.read_limit_result(res) if res else self.py_metrics(spec, vals, report)
             limit = spec.usl if spec.kind == "max" else spec.lsl
             control = evaluate_limit(vals, spec.kind, limit)
-            dmd = getattr(spec, "diamond", None) or "black"
+            dmd = _diamond(getattr(spec, "diamond", None))
             metric = "ppk" if report == "PPK" else "cpk"
             key = r.get(metric)
             lo = TARGET_LO[dmd][report.lower()]
             r["target"] = list(TARGET[dmd][report.lower()])
             r["control_issues"] = list(control["issues"])
+            # 单边同样把正态性纳入 acceptable（模板结论只看控制图，不能代替正态性）
+            ksd, ksc = ks_lilliefors(vals)
+            r.setdefault("ks_d", ksd)
+            r.setdefault("ks_crit", ksc)
+            r["normal_ok"] = bool(ksd <= ksc)
             cap_ok = key is not None and key >= lo
-            r["acceptable"] = bool(not control["issues"] and cap_ok)
+            r["acceptable"] = bool(not control["issues"] and cap_ok and r["normal_ok"])
             problems = []
+            if not r["normal_ok"]:
+                problems.append(f"正态性检验未通过（最大偏差 {ksd:.4f} > 临界 {ksc:.4f}）")
             if control["issues"]:
                 problems.append("控制图判据未通过：" + "；".join(control["issues"]))
             if not cap_ok:

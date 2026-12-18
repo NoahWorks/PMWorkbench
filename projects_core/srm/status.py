@@ -29,20 +29,38 @@ RULES: list[tuple[str, tuple[tuple[str, ...], ...], str]] = [
 ORDER = {PART_OTS: 1, PART_IS: 2}
 
 
-def _norm(part_no: str) -> str:
+def _text(value) -> str:
+    """文本归一：None 转空串，数字型零件号不带 .0。"""
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def _get(row, key) -> str:
+    """读行字段：dict 缺键 / 老库缺列时回空串。"""
+    try:
+        return _text(row[key])
+    except (KeyError, IndexError, TypeError):
+        return ""
+
+
+def _norm(part_no) -> str:
     """零件号规范化：去首尾空格、转大写，用于跨来源比较。"""
-    return (part_no or "").strip().upper()
+    return _text(part_no).strip().upper()
 
 
-def _match(name: str, groups: tuple[tuple[str, ...], ...]) -> bool:
-    low = (name or "").lower()
+def _match(name, groups: tuple[tuple[str, ...], ...]) -> bool:
+    low = _text(name).lower()
     return any(all(k in low for k in group) for group in groups)
 
 
 def part_status(store, process_id: str) -> str:
     """单个流程（零件）的状态；没有任何相关事项被批准时返回空串。"""
-    if store is None or not process_id:
+    if store is None or not _text(process_id).strip():
         return ""
+    process_id = _text(process_id).strip()
     try:
         items = store.items(process_id)
     except Exception as exc:
@@ -53,7 +71,9 @@ def part_status(store, process_id: str) -> str:
 
 def _status_from_items(items) -> str:
     """由一组事项推导状态（纯计算，不读库）。"""
-    approved = [(it["stage"], it["name"] or "") for it in items if it["status"] == "APPROVED"]
+    # 状态 / 阶段大小写与首尾空格不统一时也要认出来（与汇总口径一致）
+    approved = [(_get(it, "stage").strip().upper(), _get(it, "name"))
+                for it in items if _get(it, "status").strip().upper() == "APPROVED"]
     for stage, groups, status in RULES:
         if any(s == stage and _match(n, groups) for s, n in approved):
             return status
@@ -69,7 +89,7 @@ def _items_by_process(store) -> dict[str, list] | None:
         return None
     out: dict[str, list] = {}
     for it in rows:
-        out.setdefault(it["process_id"], []).append(it)
+        out.setdefault(_get(it, "process_id"), []).append(it)
     return out
 
 
@@ -87,19 +107,24 @@ def part_status_map(store) -> dict[str, str]:
         data_error("Valeo 门户零件清单", exc)
         return {}
     out: dict[str, str] = {}
+    seen: dict[str, str] = {}               # 规范化零件号 → out 里实际用的键
     by_proc = _items_by_process(store)
     for p in procs:
-        part_no = (p["part_no"] or "").strip()
+        part_no = _get(p, "part_no").strip()
         if not part_no:
             continue
+        pid = _get(p, "process_id")
         if by_proc is None:                 # 全量读取失败：退回逐个查询，行为不退化
-            st = part_status(store, p["process_id"])
+            st = part_status(store, pid)
         else:
-            st = _status_from_items(by_proc.get(p["process_id"], ()))
-        cur = out.get(part_no)
+            st = _status_from_items(by_proc.get(pid, ()))
+        # 同一零件号大小写写法不同视为同一零件，取最成熟状态；
+        # 键保留第一次出现的写法，不改变调用方看到的零件号形式
+        key = seen.setdefault(_norm(part_no), part_no)
+        cur = out.get(key)
         # 空状态也写进去（值为空串），调用方不必区分「没这个零件」和「这个零件没到 IS」
         if cur is None or ORDER.get(st, 0) > ORDER.get(cur, 0):
-            out[part_no] = st
+            out[key] = st
     return out
 
 
@@ -109,8 +134,18 @@ def project_is_approved(part_nos: list[str], status_map: dict[str, str]) -> bool
     没有零件号的项目不自动升级（无从判断，交给用户手动设）。
     零件号比较忽略大小写和首尾空格——项目里手填的和门户抓来的写法常不一致。
     """
-    nos = [_norm(n) for n in part_nos if n and n.strip()]
+    if isinstance(part_nos, (str, bytes)):
+        # 传单个零件号字符串时按一个零件处理，不能逐字拆开
+        part_nos = [part_nos.decode("utf-8", "ignore")
+                    if isinstance(part_nos, bytes) else part_nos]
+    nos = [_norm(n) for n in (part_nos or []) if _text(n).strip()]
     if not nos:
         return False
-    by_no = {_norm(k): v for k, v in status_map.items()}
+    # 状态值同样归一；同一零件多条记录取最成熟，避免后写的空状态覆盖 IS
+    by_no: dict[str, str] = {}
+    for k, v in (status_map or {}).items():
+        status = _text(v).strip().upper()
+        norm_key = _norm(k)
+        if ORDER.get(status, 0) >= ORDER.get(by_no.get(norm_key, ""), 0):
+            by_no[norm_key] = status
     return all(by_no.get(n) == PART_IS for n in nos)

@@ -57,7 +57,12 @@ class ReportArchiver:
             dst = dst_dir / name
             if dst.exists() or not (src_dir / name).exists():
                 continue
-            shutil.copyfile(src_dir / name, dst)
+            try:
+                # 独占创建：检查与复制之间用户放了自己的模板也不能被覆盖
+                with open(src_dir / name, "rb") as fin, open(dst, "xb") as fout:
+                    shutil.copyfileobj(fin, fout)
+            except FileExistsError:
+                continue
             dst.chmod(0o644)            # 用户可读可替换
             done.append(name)
         return done
@@ -73,7 +78,9 @@ class ReportArchiver:
     # ---------- 归档 ----------
     def gen_dir(self, code: str) -> Path:
         """某模块的生成文件目录，如 <数据根>/_生成文件/CPK-PPK。"""
-        name = GEN_DIRS.get(code) or FOLDER_MAP.get(code, code).split("/")[-1]
+        raw = GEN_DIRS.get(code) or FOLDER_MAP.get(code, code)
+        # code 清洗防穿越：只取最后一段并去非法字符，".."、"a\\..\\.." 等不能逃出生成目录
+        name = safe_name(str(raw or "").replace("\\", "/").split("/")[-1], 60)
         d = self.root / GEN_ROOT / name
         d.mkdir(parents=True, exist_ok=True)
         return d
@@ -93,17 +100,31 @@ class ReportArchiver:
         if pn:                       # 按零件号分文件夹，同一零件的报告集中放
             dest_dir = dest_dir / safe_name(pn, 60)
             dest_dir.mkdir(parents=True, exist_ok=True)
-        dest = dest_dir / safe_name(src.name, 120)
-        i = 2
-        while dest.exists():
-            dest = dest_dir / f"{dest.stem} ({i}){dest.suffix}"
-            i += 1
-        shutil.copy2(src, dest)
+        base = dest_dir / safe_name(src.name, 120)
+        dest, i = base, 2
+        while True:
+            side = dest.with_suffix(dest.suffix + ".meta.json")
+            if dest.exists() or (meta and side.exists()):
+                dest = dest_dir / f"{base.stem} ({i}){base.suffix}"
+                i += 1
+                continue
+            try:
+                # 独占创建防覆盖：并发归档同名时后到者自动改名，不冲掉先到者
+                with open(src, "rb") as fin, open(dest, "xb") as fout:
+                    shutil.copyfileobj(fin, fout)
+                shutil.copystat(src, dest)
+                break
+            except FileExistsError:
+                dest = dest_dir / f"{base.stem} ({i}){base.suffix}"
+                i += 1
+            except OSError:
+                dest.unlink(missing_ok=True)   # 不留半截文件
+                raise
         if meta:
             try:
                 side = dest.with_suffix(dest.suffix + ".meta.json")
-                side.write_text(json.dumps(meta, ensure_ascii=False, indent=1),
-                                encoding="utf-8")
+                with open(side, "x", encoding="utf-8") as fh:   # 不覆盖已有附注
+                    fh.write(json.dumps(meta, ensure_ascii=False, indent=1))
             except OSError:
                 pass          # 附注写不进去不影响报告本身
         return dest, project
@@ -113,9 +134,12 @@ class ReportArchiver:
         folder = self.gen_dir(code)
         out = []
         for f in (folder.rglob("*") if folder.is_dir() else []):
-            if not f.is_file():
-                continue
-            st = f.stat()
+            if not f.is_file() or f.name.lower().endswith(".meta.json"):
+                continue      # meta 附注不是报告本身，不进历史列表
+            try:
+                st = f.stat()
+            except OSError:
+                continue      # 扫描期间被删掉的文件直接跳过
             try:
                 rel = f.relative_to(folder)
                 owner = rel.parts[0] if len(rel.parts) > 1 else ""

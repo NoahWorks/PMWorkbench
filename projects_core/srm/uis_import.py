@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from itertools import chain
 from pathlib import Path
 
@@ -43,12 +43,15 @@ class UisRow:
 
 
 def _text(v) -> str:
-    if v is None:
+    if v is None or isinstance(v, bool):
         return ""
     if isinstance(v, datetime):
         return v.date().isoformat()
     if isinstance(v, date):
         return v.isoformat()
+    if isinstance(v, float) and v.is_integer():
+        # 数字型零件号从 Excel 读出是 12345.0，不能带 .0 与门户零件号比对
+        return str(int(v))
     return str(v).strip()
 
 
@@ -60,6 +63,12 @@ def _as_date(v) -> str:
         return v.date().isoformat()
     if isinstance(v, date):
         return v.isoformat()
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        # 日期单元格丢了数字格式时会读成 Excel 序列号（2026 年约 46000）；
+        # 只认合理区间，避免把普通数字误当日期
+        if 30000 <= v <= 60000:
+            return (date(1899, 12, 30) + timedelta(days=int(v))).isoformat()
+        return ""
     d = parse_date(_text(v))
     return d.isoformat() if d else ""
 
@@ -78,8 +87,12 @@ def _pick_columns(header: list, sample: list | None = None) -> dict[str, int]:
     sample = sample or []
     out: dict[str, int] = {}
     for field, keys in HEADER_KEYS.items():
-        hits = [i for i, h in enumerate(normed)
-                if any(_norm(k) == h or _norm(k) in h for k in keys)]
+        # 表头与关键字完全一致的列优先于仅包含关键字的列
+        # （如 "Valeo FDPR" 与 "Valeo FDPR (旧)" 并存时不能选错）
+        exact = [i for i, h in enumerate(normed)
+                 if any(_norm(k) == h for k in keys)]
+        hits = exact or [i for i, h in enumerate(normed)
+                         if any(_norm(k) in h for k in keys)]
         if not hits:
             continue
         if len(hits) > 1 and sample:
@@ -101,7 +114,11 @@ def load_uis(path: str | Path, sheet: str | None = None) -> tuple[list[UisRow], 
     path = Path(path)
     wb = load_workbook(path, data_only=True, read_only=True)
     try:
+        if not wb.sheetnames:
+            return [], ["文件里没有任何工作表。请确认选择的是 UIS 跟踪表。"]
         name = sheet
+        if name and name not in wb.sheetnames:
+            return [], [f"文件里没有名为「{name}」的工作表。请确认选择的是 UIS 跟踪表。"]
         if not name:
             name = next((s for s in wb.sheetnames if s.strip() in SHEET_CANDIDATES), None)
             name = name or wb.sheetnames[0]

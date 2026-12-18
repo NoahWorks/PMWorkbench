@@ -36,6 +36,7 @@ class ShippingImportDialog(QDialog):
         self.result = None
         self.undo_result = None
         self.mapping_combos = {}
+        self._busy = False          # 正在写台账（导入/撤销）时禁止关闭对话框
         self.setWindowTitle("发货 Excel 智能导入")
         self.setModal(True)
         self.setMinimumSize(900, 620)
@@ -85,6 +86,7 @@ class ShippingImportDialog(QDialog):
         layout.addWidget(tip)
         row = QHBoxLayout()
         self.file_label = QLabel("尚未选择文件")
+        self.file_label.setTextFormat(Qt.TextFormat.PlainText)   # 文件路径不能按富文本解析
         self.file_label.setStyleSheet(f"color: {C['text_sub']}; border: none;")
         row.addWidget(self.file_label, 1)
         browse = QPushButton("浏览…")
@@ -181,6 +183,7 @@ class ShippingImportDialog(QDialog):
         title.setStyleSheet("font-size: 20px; font-weight: 600; border: none;")
         layout.addWidget(title)
         self.result_label = QLabel("")
+        self.result_label.setTextFormat(Qt.TextFormat.PlainText)
         self.result_label.setWordWrap(True)
         self.result_label.setStyleSheet("font-size: 13px; border: none;")
         layout.addWidget(self.result_label)
@@ -258,9 +261,25 @@ class ShippingImportDialog(QDialog):
         return out
 
     def _make_preview(self):
+        mapping = self._mapping()
+        # 同一 Excel 列映射到多个字段多半是选错了：直接阻止并指出冲突，
+        # 否则两个字段会静默读到同一列的值
+        seen: dict[int, str] = {}
+        dups = []
+        for key, column in mapping.items():
+            if column in seen:
+                dups.append(f"「{field_label(seen[column])}」与「{field_label(key)}」"
+                            f"都选了 {_column_name(column)} 列")
+            else:
+                seen[column] = key
+        if dups:
+            Msg.warn(self, "字段映射重复",
+                     "同一 Excel 列不能同时映射到多个台账字段，请调整：\n"
+                     + "\n".join(dups))
+            return
         try:
             self.preview = build_preview(
-                self.store, self.path, self._mapping(),
+                self.store, self.path, mapping,
                 sheet_name=self.sheet_combo.currentData(),
                 duplicate_policy=self.policy_combo.currentData())
         except Exception as exc:
@@ -306,16 +325,21 @@ class ShippingImportDialog(QDialog):
             f"预览指纹：{preview.fingerprint[:12]}…　确认时会再次校验台账版本，防止盲写。")
 
     def _commit(self):
+        self._busy = True
         try:
             self.result = commit_preview(self.store, self.preview, self.preview.fingerprint)
         except Exception as exc:
             Msg.warn(self, "导入未执行", str(exc))
             return
+        finally:
+            self._busy = False
         self.result_label.setText(
             f"导入完成：新增 {self.result.created}，更新 {self.result.updated}，"
             f"跳过重复 {self.result.skipped_duplicates}，错误 {self.result.errors}。\n\n"
             f"撤销批次：{self.result.batch_id or '（无有效记录，未写入）'}\n"
             "如需撤销，可点击下方按钮；系统会先列出影响范围，后续编辑过的记录不会被覆盖。")
+        # 新批次可撤销一次；没有写入批次时按钮保持禁用
+        self.btn_undo_result.setEnabled(bool(self.result.batch_id))
         self.imported.emit()
         self._go(3)
 
@@ -357,11 +381,17 @@ class ShippingImportDialog(QDialog):
         if not Msg.ask(self, "确认撤销上次发货导入", text,
                        yes="确认撤销", no="取消", danger=True):
             return
+        self._busy = True
         try:
             self.undo_result = undo_import(self.store, preview, preview.fingerprint, confirmed=True)
         except Exception as exc:
             Msg.warn(self, "撤销未执行", str(exc))
             return
+        finally:
+            self._busy = False
+        # 撤销成功后禁用两个入口：再点会撤销到更早的批次，容易误撤
+        self.btn_undo_start.setEnabled(False)
+        self.btn_undo_result.setEnabled(False)
         self.undone.emit()
         Msg.info(self, "撤销完成",
                  f"新增记录已移入回收站 {self.undo_result.trashed} 条，"
@@ -370,7 +400,20 @@ class ShippingImportDialog(QDialog):
         if self.pages.currentIndex() == 3:
             self.result_label.setText(self.result_label.text() + "\n\n该批次已执行撤销。")
 
+    def reject(self):
+        if self._busy:      # 写台账途中 Esc/关闭不能把对话框先销毁
+            return
+        super().reject()
+
+    def closeEvent(self, event):  # noqa: N802  Qt 接口名
+        if self._busy:
+            event.ignore()
+            return
+        super().closeEvent(event)
+
     def _close(self):
+        if self._busy:
+            return
         if self.result is not None or self.undo_result is not None:
             self.accept()
         else:

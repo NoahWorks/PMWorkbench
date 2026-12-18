@@ -86,12 +86,13 @@ class SrmChangesDialog(QDialog):
         root.addWidget(self.table, 1)
         self.empty_label = QLabel("还没有可显示的门户变更；旧数据库首次同步只建立基线。")
         self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.empty_label.setStyleSheet("color: #778499; padding: 8px;")
+        # 用主题色而非写死浅灰：深色主题下写死的颜色几乎看不见
+        self.empty_label.setStyleSheet(f"color: {C['text_faint']}; padding: 8px;")
         root.addWidget(self.empty_label)
 
         buttons = QHBoxLayout()
         self.summary_label = QLabel("")
-        self.summary_label.setStyleSheet("color: #65748a;")
+        self.summary_label.setStyleSheet(f"color: {C['text_sub']};")   # 主题色，深色下可读
         buttons.addWidget(self.summary_label)
         buttons.addStretch(1)
         refresh_button = QPushButton("刷新")

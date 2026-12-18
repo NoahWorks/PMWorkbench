@@ -112,6 +112,13 @@ def build_snapshot(db, srm_store, ship_store, todo_store,
     if todo_store is not None:
         try:
             for todo in todo_store.open_items():
+                # 限定分享范围时，手动待办也按 project_id 收窄（无关联项目的不显示）
+                if only_project_ids is not None:
+                    pid = todo.project_id
+                    if isinstance(pid, str) and pid.strip().lstrip("-").isdigit():
+                        pid = int(pid)
+                    if pid not in only_project_ids:
+                        continue
                 add_todo(_todo_row(todo, today, manual=True))
         except Exception:                       # noqa: BLE001
             warnings.append("手动待办暂不可用")

@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import threading
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -307,10 +306,14 @@ class _ImportProgress(QDialog):
         self.setModal(True)
         self.setMinimumWidth(380)
         self.cancel_ev = threading.Event()
+        self._finished = False          # 导入真正结束（done 回调到达）后才允许关闭
+        self.result = None
+        self.err = None
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 20, 24, 18)
         lay.setSpacing(12)
         self.lb = QLabel(f"正在导入 {total} 个项目…")
+        self.lb.setTextFormat(Qt.TextFormat.PlainText)   # 进度里含门户项目名等用户数据
         self.lb.setWordWrap(True)
         lay.addWidget(self.lb)
         self.bar = QProgressBar()
@@ -337,8 +340,30 @@ class _ImportProgress(QDialog):
         if current:
             self.lb.setText(f"正在导入：{current}（{done + 1}/{total}）")
 
-    def closeEvent(self, ev):  # noqa: N802  Qt 接口名
+    def on_done(self, result, err):
+        """导入结束回调（绑定方法 + 排队连接，保证在界面线程执行）。"""
+        self.result, self.err = result, err
+        self._finished = True
+        self.accept()
+
+    def _request_cancel(self):
         self.cancel_ev.set()
+        self.lb.setText("正在取消…已导入的项目会保留。")
+        self.btn.setEnabled(False)
+
+    def reject(self):
+        # 导入未结束时 Esc/关闭只表示取消：进度框必须留到 done 回调安全收尾，
+        # 否则对话框先销毁、后台还在写数据，回调只能访问已销毁的控件
+        if not self._finished:
+            self._request_cancel()
+            return
+        super().reject()
+
+    def closeEvent(self, ev):  # noqa: N802  Qt 接口名
+        if not self._finished:
+            self._request_cancel()
+            ev.ignore()
+            return
         super().closeEvent(ev)
 
 
@@ -352,24 +377,17 @@ def import_with_progress(parent, db_root, selection: list[dict]) -> ImportResult
     dlg = _ImportProgress(parent, len(selection))
     w = Worker(import_selection, str(db_root), selection, cancel=dlg.cancel_ev)
     w.bind_progress()
-    w.progress.connect(dlg.on_progress)
-    out: dict = {}
-
-    def _done(result, err):
-        out["result"], out["err"] = result, err
-        dlg.accept()
-
-    w.done.connect(_done)
+    # 回调接绑定方法并显式排队到界面线程：接闭包没有接收者对象，
+    # 会在子线程里直接改界面（accept、改文字），跨版本行为也不一致
+    w.progress.connect(dlg.on_progress, Qt.ConnectionType.QueuedConnection)
+    w.done.connect(dlg.on_done, Qt.ConnectionType.QueuedConnection)
     w.start()
-    dlg.exec()                          # 导入完成或用户取消后返回
-    # 对话框先关、线程还在收尾时，done 信号还排在主线程的事件队列里：
-    # 这里一边等线程结束一边转事件循环，否则会把「已导入 N 个」当成 0 个返回
-    deadline = time.monotonic() + 10.0
-    while "result" not in out and time.monotonic() < deadline:
+    dlg.exec()                          # 导入结束（或取消后收尾完成）才返回
+    # 兜底：done 信号若还排在事件队列里，一边等线程结束一边转事件循环，
+    # 不能把还没收到的结果当成「已取消、导入 0 个」返回
+    while not dlg._finished:
         w.wait(100)
         QApplication.processEvents()
-    if "result" not in out:
-        out["result"] = ImportResult(cancelled=True)
-    if out.get("err") is not None:
-        raise out["err"]
-    return out["result"]
+    if dlg.err is not None:
+        raise dlg.err
+    return dlg.result if dlg.result is not None else ImportResult(cancelled=True)

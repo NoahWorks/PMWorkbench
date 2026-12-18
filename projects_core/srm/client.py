@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import math
 import re
 import time
 import threading
@@ -11,6 +12,7 @@ import html as H
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Callable
+from urllib.parse import quote, urljoin, urlparse, urlunsplit
 
 import requests
 
@@ -64,6 +66,44 @@ IMAGE_CODE_STATUS = {
     "stageStatusPending": "pending",
     "none": "",
 }
+
+
+#: 增量同步指纹包含的总表字段。part_desc / orgaloc / supplier 同样来自总表，
+#: 漏掉它们会让「只有这几列变了」的零件被误判无变化、永远不更新。
+SIGNATURE_FIELDS = (
+    "project", "type", "part_no", "part_desc", "rev_level", "orgaloc", "supplier",
+    "vrf", "tooling_launch", "supplier_fpdr", "is_validation",
+    "soco", "svrf", "desv", "prov", "sisv", "pqag", "sl",
+)
+
+
+def _sig_text(value) -> str:
+    """指纹字段归一：None 与空串、整数与数字串、首尾空格都视为同一值。
+
+    总表抓来的值是已 strip 的字符串，库里老数据 / 回收站恢复的数据可能带
+    None、整数或空格；不归一会让同一零件两边指纹永远对不上、每次全量重抓。
+    """
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
+
+
+def process_signature(values, stage_ids) -> tuple:
+    """由「字段名→值」与阶段 ID 表算指纹，抓取端与存储端共用，保证算法一致。
+
+    阶段 ID 固定按 STAGE_KEYS 全量输出（缺失填空串）：以前抓取端只输出
+    页面上出现的阶段、存储端输出全部七个阶段，只要有一个阶段没链接，
+    两边指纹就永远不一致，增量跳过完全失效。
+    """
+    values = values or {}
+    ids = {}
+    if isinstance(stage_ids, dict):
+        for key, val in stage_ids.items():
+            ids[str(key).strip().upper()] = _sig_text(val)
+    return tuple(_sig_text(values.get(name)) for name in SIGNATURE_FIELDS) + (
+        tuple((key, ids.get(key.upper(), "")) for key in STAGE_KEYS),)
 
 
 def _txt(s: str) -> str:
@@ -270,11 +310,58 @@ def _guard_permission(html: str) -> None:
         raise PortalAccessError("门户提示：当前账号无权打开该 PQA 流程")
 
 
+def _same_origin_url(value: str, page_url: str, *, require_login_path: bool = False) -> str:
+    """把表单 action / 跳转地址解析为绝对地址，并校验与门户同源。
+
+    账号密码只能发往 https://suppliers.valeo.com：页面被篡改、被重定向到
+    仿冒站或 action 写成第三方地址时，一律拒绝，绝不把凭据 POST 出去。
+    相对地址按当前页面解析；协议相对（//evil.example/...）、http 降级、
+    带 userinfo、非 443 端口、反斜杠混淆都判为异源。
+    """
+    raw = ("" if value is None else str(value)).strip()
+    if not raw or "\\" in raw or any(ord(c) <= 32 for c in raw):
+        raise RuntimeError("登录表单地址异常，已中止登录以保护账号密码")
+    url = urljoin(page_url or f"{BASE}/suppliers/", raw)
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        raise RuntimeError("登录表单地址异常，已中止登录以保护账号密码") from None
+    if (parsed.scheme != "https" or parsed.hostname != urlparse(BASE).hostname
+            or port not in (None, 443) or parsed.username or parsed.password):
+        raise RuntimeError("登录表单指向了非门户地址，已中止登录以保护账号密码")
+    if require_login_path and "login.administrate" not in parsed.path:
+        raise RuntimeError("登录表单指向了非门户地址，已中止登录以保护账号密码")
+    # 片段不会发给服务器，去掉；默认端口 443 一并归一，提交地址保持规范形式
+    return urlunsplit((parsed.scheme, parsed.hostname, parsed.path, parsed.query, ""))
+
+
+def _norm_delay(value, default: float = 0.4) -> float:
+    """请求间隔归一：非数字 / NaN / 无穷回退默认，负数与过大值钳制。"""
+    try:
+        delay = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(delay):
+        return default
+    return max(0.0, min(5.0, delay))
+
+
+def _norm_int(value, default: int) -> int:
+    """整数参数归一：布尔与无法解析的值回退默认（如 workers="abc"）。"""
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 class ValeoClient:
     def __init__(self, user: str, password: str, delay: float = 0.4):
-        self.user = user
-        self.password = password
-        self.delay = delay
+        self.user = "" if user is None else str(user).strip()
+        self.password = "" if password is None else str(password)
+        self.delay = _norm_delay(delay)
         self.s = requests.Session()
         self.s.headers.update({"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"})
         self.logged_in = False
@@ -284,16 +371,41 @@ class ValeoClient:
     def login(self) -> None:
         r = self.s.get(f"{BASE}/suppliers/", timeout=30)
         r.raise_for_status()
-        m = re.search(r'action="([^"]*login\.administrate[^"]*)"', r.text)
-        if not m:
+        # 找登录表单的 action（双引号 / 单引号都认，属性名大小写不敏感）；
+        # 找到后必须校验同源，异源直接拒绝，凭据绝不发往第三方。
+        action = ""
+        for m in re.finditer(r"""(?<![-\w])action\s*=\s*(?:"([^"]*)"|'([^']*)')""",
+                             r.text or "", re.I):
+            value = H.unescape(m.group(1) or m.group(2) or "")
+            if "login.administrate" in value:
+                action = _same_origin_url(value, getattr(r, "url", ""),
+                                          require_login_path=True)
+                break
+        if not action:
             raise RuntimeError("未找到登录表单，门户结构可能已变化")
-        action = H.unescape(m.group(1))
-        if action.startswith("/"):
-            action = BASE + action
-        r2 = self.s.post(action, data={"userLogin": self.user, "userPassword": self.password},
-                         timeout=30, allow_redirects=True)
+        # 跳转也逐跳校验同源：307/308 会原样重发请求体，若被跳到第三方
+        # 等于把密码再发一遍；301/302/303 按惯例改 GET、不带凭据。
+        url, method = action, "post"
+        r2 = None
+        for _ in range(6):
+            if method == "post":
+                r2 = self.s.post(url, data={"userLogin": self.user,
+                                            "userPassword": self.password},
+                                 timeout=30, allow_redirects=False)
+            else:
+                r2 = self.s.get(url, timeout=30, allow_redirects=False)
+            status = getattr(r2, "status_code", 200) or 200
+            headers = getattr(r2, "headers", None) or {}
+            location = headers.get("Location") or headers.get("location") or ""
+            if status not in (301, 302, 303, 307, 308) or not location:
+                break
+            url = _same_origin_url(location, url)
+            if status in (301, 302, 303):
+                method = "get"
+        else:
+            raise RuntimeError("登录跳转次数过多，已中止登录")
         r2.raise_for_status()
-        if "userPassword" in r2.text and "退出登陆" not in r2.text:
+        if "userPassword" in (r2.text or "") and "退出登陆" not in (r2.text or ""):
             raise RuntimeError("登录失败：账号或密码不正确，或账号被锁定")
         self.logged_in = True
 
@@ -320,6 +432,7 @@ class ValeoClient:
         _guard_login(r)
         rows = self._parse_list(r.text)
         total_pages = self._total_pages(r.text)
+        max_pages = max(1, _norm_int(max_pages, 100))
         url = f"{BASE}/suppliers/displayInitiatedDashBoardProcesses.administrate"
         last_page = min(total_pages, max_pages)
         self.list_complete = last_page >= total_pages
@@ -408,7 +521,7 @@ class ValeoClient:
         """抓单个零件的 PQA 流程详情（DESV / PROV / SISV 三个阶段的事项）。"""
         self._check_login()
         sess = session or self.s
-        r = sess.get(DETAIL_URL.format(pid=process_id), timeout=60)
+        r = sess.get(DETAIL_URL.format(pid=quote(str(process_id), safe="")), timeout=60)
         r.raise_for_status()
         h = r.text
         # 会话失效时门户不会返回 401，而是 302 到登录页、HTTP 仍是 200。
@@ -464,7 +577,7 @@ class ValeoClient:
         """
         self._check_login()
         sess = session or self.s
-        r = sess.get(STAGE_URL.format(sid=stage_id), timeout=60)
+        r = sess.get(STAGE_URL.format(sid=quote(str(stage_id), safe="")), timeout=60)
         r.raise_for_status()
         _guard_login(r)
         h = r.text
@@ -509,13 +622,15 @@ class ValeoClient:
     def signature(row: ProcessRow) -> tuple:
         """判断「这个零件的数据有没有变」用的指纹。
 
-        只取总表上能看到的字段：任一阶段状态、日期、FDPR、版本、流程号或阶段 ID 变了，
-        就认为需要重新抓明细；全都一样就复用上次的结果，省掉 4 次请求。
+        只取总表上能看到的字段：任一阶段状态、FDPR、版本、供应商、零件描述、
+        组织地点或阶段 ID 变了，就认为需要重新抓明细；全都一样就复用上次的
+        结果，省掉 4 次请求。与 Store.signatures 共用 process_signature，
+        保证同一零件在抓取端与存储端算出的指纹完全一致。
         """
-        return (row.project, row.type, row.part_no, row.rev_level, row.vrf,
-                row.tooling_launch, row.supplier_fpdr, row.is_validation,
-                row.soco, row.svrf, row.desv, row.prov, row.sisv, row.pqag, row.sl,
-                tuple(sorted(row.stage_ids.items())))
+        if isinstance(row, dict):
+            return process_signature(row, row.get("stage_ids"))
+        values = {name: getattr(row, name, "") for name in SIGNATURE_FIELDS}
+        return process_signature(values, getattr(row, "stage_ids", None))
 
     def fetch_all(self, progress: Callable[[int, int, str], None] | None = None,
                   cancelled: Callable[[], bool] | None = None,
@@ -547,6 +662,12 @@ class ValeoClient:
         rows = self.fetch_process_list(progress=progress, cancelled=cancelled,
                                        max_pages=max_pages)
         reuse = reuse or {}
+        if isinstance(only_parts, (str, bytes)):
+            # 传单个零件号字符串时按一个零件处理，不能按子串匹配
+            only_parts = {only_parts.decode("utf-8", "ignore")
+                          if isinstance(only_parts, bytes) else only_parts}
+        if only_parts is not None:
+            only_parts = {str(x).strip() for x in only_parts}
         todo = [r for r in rows if reuse.get(r.process_id) != self.signature(r)]
         if only_parts is not None:
             # O6「重试失败项」：只抓上次失败的零件，其余零件完全不动
@@ -627,7 +748,7 @@ class ValeoClient:
                 if sid:
                     task_list.append(("stage", row, key, sid))
 
-        n_workers = max(1, min(int(workers or 1) * 2, 8))
+        n_workers = max(1, min(_norm_int(workers, 3) * 2, 8))
         if progress and total > 1:
             progress(0, total, f"按请求并发抓取，并发数 {n_workers}")
 

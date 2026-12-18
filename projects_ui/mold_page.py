@@ -244,6 +244,7 @@ class MoldDialog(DirtyAwareDialog):
         outer.addLayout(form)
 
         self.error_label = QLabel("")
+        self.error_label.setTextFormat(Qt.TextFormat.PlainText)   # 报错里含用户填的日期等原文
         self.error_label.setWordWrap(True)
         self.error_label.setStyleSheet(f"color: {C['danger']}; border: none;")
         outer.addWidget(self.error_label)
@@ -284,8 +285,14 @@ class MoldDialog(DirtyAwareDialog):
         self.part_no.clear()
         self.part_no.addItem("", "")
         index = self.project.currentIndex()
-        if index >= 0 and self.project.currentText() == self.project.itemText(index) and index > 0:
-            for part in self._projects[index - 1].parts:
+        # 按 project_id 查项目，不要按下拉行号推算（行号与项目列表一旦错位就会串零件）
+        project_id = self.project.itemData(index) if index >= 0 else ""
+        linked = (bool(project_id)
+                  and self.project.currentText() == self.project.itemText(index))
+        project = next((p for p in self._projects if str(p.id) == str(project_id)),
+                       None) if linked else None
+        if project is not None:
+            for part in project.parts:
                 self.part_no.addItem(part.part_no, part.part_name)
         self.part_no.setEditText(current)
         self.part_no.blockSignals(False)
@@ -300,7 +307,11 @@ class MoldDialog(DirtyAwareDialog):
             self.edits["t0_date"].setText(text.strip())
 
     def _load(self, record: dict):
-        index = self.project.findText(record.get("project_name", ""))
+        # 优先按 project_id 回填：同名项目按名称匹配会选到第一个，零件列表随之串掉
+        index = (self.project.findData(record["project_id"])
+                 if record.get("project_id") else -1)
+        if index < 0:
+            index = self.project.findText(record.get("project_name", ""))
         if index >= 0:
             self.project.setCurrentIndex(index)
         else:
@@ -320,15 +331,13 @@ class MoldDialog(DirtyAwareDialog):
         project_index = self.project.currentIndex()
         linked_project = (project_index >= 0 and
                           self.project.currentText() == self.project.itemText(project_index))
-        part_index = self.part_no.currentIndex()
-        linked_part = part_index > 0 and self.part_no.currentText() == self.part_no.itemText(part_index)
         result = {key: edit.text().strip() for key, edit in self.edits.items()}
         result.update({
             "project_name": self.project.currentText().strip(),
             "project_id": str(self.project.itemData(project_index) or "") if linked_project else "",
             "part_no": self.part_no.currentText().strip(),
-            "part_name": (self.part_no.itemData(part_index) or "") if linked_part
-                         else self.edits["part_name"].text().strip(),
+            # 零件名称以输入框为准（选零件时已自动填入）：用户改过/清空后不能被下拉数据覆盖回去
+            "part_name": self.edits["part_name"].text().strip(),
             "remark": self.remark.toPlainText().strip(),
         })
         return result
@@ -530,8 +539,10 @@ class MoldPage(QWidget):
         return all(word in haystack for word in query.split())
 
     def selected_id(self) -> str | None:
-        row = self.table.currentRow()
-        item = self.table.item(row, 0) if row >= 0 else None
+        # 以实际选中行为准：currentRow 在取消选中后仍停在旧行，按它取会操作错记录
+        model = self.table.selectionModel()
+        rows = model.selectedRows() if model else []
+        item = self.table.item(rows[0].row(), 0) if rows else None
         return item.data(Qt.ItemDataRole.UserRole) if item else None
 
     def select_mold(self, mold_id: str) -> None:

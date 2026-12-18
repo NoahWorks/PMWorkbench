@@ -219,7 +219,10 @@ def normalize_items(it: dict) -> list[dict]:
                 qty = ''
             unit = str(r.get('unit') or '').strip()
             if pn or nm or qty != '':
-                row = {'part_no': pn, 'part_name': nm, 'qty': qty, 'unit': unit}
+                # 未知键原样保留：保存一次不能把外部系统/新版字段静默丢掉
+                row = {k: v for k, v in r.items()
+                       if k not in ITEM_KEYS and not str(k).startswith('_')}
+                row.update({'part_no': pn, 'part_name': nm, 'qty': qty, 'unit': unit})
                 for k in ('name_en', 'project_name', 'order_type', 'po_no',
                           'sample_status', 'prod_date'):
                     row[k] = str(r.get(k) or '').strip()
@@ -384,6 +387,15 @@ class ShipStore:
         clean['qty'], clean['unit'] = det[0]['qty'], det[0]['unit']
         clean['dest_type'] = norm_dest(clean.get('dest_type'))
         clean['docs'] = list(item.get('docs') or [])
+        # 未知键原样保留（新字段/外部字段），但 list() 的派生键不能写回台账
+        _known = set(HEAD_KEYS) | set(EXTRA_KEYS) | {
+            'id', 'items', 'docs', 'created', 'modified',
+            'part_no', 'part_name', 'qty', 'unit',
+            'part_count', 'qty_total', 'qty_total_text', 'status_label',
+            'status_color', 'status_stored', 'days_left'}
+        for k, v in item.items():
+            if k not in _known and not str(k).startswith('_'):
+                clean[k] = v
         for key in EXTRA_KEYS:
             value = item.get(key)
             if isinstance(value, str) and value.strip():
@@ -399,6 +411,10 @@ class ShipStore:
                     for key in EXTRA_KEYS:          # 表单里没有的字段：本次没给就沿用原值
                         if key not in clean and old.get(key):
                             clean[key] = old[key]
+                    for k, v in old.items():        # 旧记录的未知键同样保留
+                        if k not in _known and k not in clean \
+                                and not str(k).startswith('_'):
+                            clean[k] = v
                     clean['id'] = sid
                     clean['created'] = old.get('created', datetime.now().isoformat(timespec='seconds'))
                     clean['modified'] = datetime.now().isoformat(timespec='seconds')
@@ -581,8 +597,9 @@ class ShipStore:
                     # 公式注入：openpyxl 会把以 = + - @ 开头的字符串推断成公式，
                     # 门户/导入来的项目名、备注一旦带 =cmd，导出表在别人机器上就会执行。
                     # 强制按文本单元格写，Excel 只当普通字符串显示。
-                    if isinstance(v, str) and v[:1] in ('=', '+', '-', '@'):
+                    if isinstance(v, str) and v.lstrip(' \t\r\n')[:1] in ('=', '+', '-', '@', '|', '%'):
                         cell.data_type = 's'
+                        cell.quotePrefix = True
                     cell.border = border
                     cell.alignment = Alignment(vertical='center', wrap_text=(fk == 'remark'))
                     if fk in ('qty', 'box_qty') and isinstance(v, (int, float)):
@@ -665,6 +682,9 @@ class ShipStore:
             a = ws2.cell(row=i, column=1, value=k)
             a.font = Font(size=10, bold=k in ('总批次', '零件行数', '待发货合计', '已完成合计'))
             b = ws2.cell(row=i, column=2, value=v)
+            if isinstance(v, str) and v.lstrip(' \t\r\n')[:1] in ('=', '+', '-', '@', '|', '%'):
+                b.data_type = 's'
+                b.quotePrefix = True
             b.font = Font(size=10, bold=True,
                           color='C00000' if (k == '　已延误' and isinstance(v, int) and v > 0) else '000000')
             b.alignment = Alignment(horizontal='center')

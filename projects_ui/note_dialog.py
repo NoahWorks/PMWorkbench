@@ -79,10 +79,12 @@ class NoteViewDialog(QDialog):
 
         head = QHBoxLayout()
         title = QLabel(f"{_pretty_date(item.date)} 备注")
+        title.setTextFormat(Qt.TextFormat.PlainText)
         title.setStyleSheet(f"font-size: {FS['title']}px; font-weight: 600; color: {C['text']};")
         head.addWidget(title)
         if item.updated_at:
             sub = QLabel(item.updated_at[-5:] if len(item.updated_at) >= 16 else "")
+            sub.setTextFormat(Qt.TextFormat.PlainText)
             sub.setStyleSheet(f"font-size: {FS['caption']}px; color: {C['text_faint']};")
             head.addWidget(sub)
         head.addStretch(1)

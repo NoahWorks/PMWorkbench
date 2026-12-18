@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 
 from .store import Store, parse_date, plan_of
 
@@ -20,9 +21,52 @@ ITEM_STATUS_CN = {"APPROVED": "已批准", "OPEN": "未提交", "SUBMITTED": "�
 
 def status_cn(status: str) -> str:
     """状态中文。门户上没给状态的，说明该事项还没开始。"""
-    if not status:
+    key = "" if status is None else str(status).strip()
+    if not key:
         return "未开始"
-    return ITEM_STATUS_CN.get(status, status)
+    # 状态大小写 / 首尾空格不统一时也要认出来，未知状态原样保留
+    upper = {k.upper(): v for k, v in ITEM_STATUS_CN.items()}
+    return upper.get(key.upper(), key)
+
+
+# 合法数值（带符号整数 / 小数 / 科学计数 / 百分比）：原样写入，不加引号前缀破坏它
+_NUMERIC_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?%?$")
+
+
+def _safe_cell(value):
+    """防 Excel 公式注入：用户文本以 =、+、-、@ 开头时加单引号前缀按文本保存。
+
+    前导空白 / 制表符后接这些符号同样危险（Excel 会先去空白再判公式）。
+    合法数值字符串（如 -123、+3.14）与真正的数值类型原样保留，不破坏数据。
+    不能只靠导出后的样式润色兜底：润色失败被吞掉时公式就会原样落盘。
+    """
+    if value is None or isinstance(value, (int, float, bool)):
+        return value
+    if not isinstance(value, str):
+        return value
+    stripped = value.lstrip(" \t\r\n")
+    if stripped[:1] in ("=", "+", "-", "@") and not _NUMERIC_RE.match(stripped):
+        return "'" + value
+    return value
+
+
+def _keep_set(keep):
+    """筛选零件号集合归一：传单个零件号字符串时按一个零件处理，不能按子串匹配。"""
+    if keep is None:
+        return None
+    if isinstance(keep, (str, bytes)):
+        keep = [keep.decode("utf-8", "ignore") if isinstance(keep, bytes) else keep]
+    return {"" if x is None else str(x) for x in keep}
+
+
+def _text(value) -> str:
+    """单元格文本归一：None 转空串，数字型零件号不带 .0。"""
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
 
 STAGES = ["DESV", "PROV", "SISV"]
 
@@ -33,7 +77,8 @@ COUNTABLE_STATUS = ("APPROVED", "OPEN", "SUBMITTED", "REJECTED")
 
 def countable(it) -> bool:
     """这条事项是否参与统计：有事项 ID 且状态是可提交的四种之一。"""
-    return bool(it["item_id"]) and (it["status"] or "").strip().upper() in COUNTABLE_STATUS
+    return bool(_text(it["item_id"]).strip()) and \
+        _text(it["status"]).strip().upper() in COUNTABLE_STATUS
 
 def _load_openpyxl() -> None:
     """汇总统计保持轻量；只有真正导出 Excel 时才加载 openpyxl/NumPy。"""
@@ -49,9 +94,17 @@ def _load_openpyxl() -> None:
         BORDER = Border(left=thin, right=thin, top=thin, bottom=thin)
 
 
+def _get(row, key):
+    """读行字段：老库缺列 / dict 缺键时回空串，不让汇总整页崩掉。"""
+    try:
+        return row[key]
+    except (KeyError, IndexError, TypeError):
+        return ""
+
+
 def _norm_date(text: str) -> str:
     """门户里的日期是 2026/11/13 这种格式，统一成 2026-11-13。"""
-    text = (text or "").strip()
+    text = _text(text).strip()
     if not text:
         return ""
     d = parse_date(text)
@@ -84,20 +137,20 @@ def summarize(store: Store, snap=None) -> list[dict]:
             continue
         a = agg.setdefault(it["process_id"], {
             "process_id": it["process_id"],
-            "project": p["project"], "part_no": p["part_no"],
-            "part_name": p["part_name"] or p["part_desc"],
-            "rev_level": (p["rev_level"] if "rev_level" in p.keys() else "") or "",
-            "pqa_process_no": (p["pqa_process_no"] if "pqa_process_no" in p.keys() else "") or "",
+            "project": _text(_get(p, "project")), "part_no": _text(_get(p, "part_no")),
+            "part_name": _text(_get(p, "part_name")) or _text(_get(p, "part_desc")),
+            "rev_level": _text(_get(p, "rev_level")),
+            "pqa_process_no": _text(_get(p, "pqa_process_no")),
             "stages": {s: {"total": 0, "done": 0, "open": 0, "submitted": 0} for s in STAGES},
             "plans": [],
-            "supplier_fpdr": _norm_date(p["supplier_fpdr"] if "supplier_fpdr" in p.keys() else ""),
-            "supplier": p["supplier"] if "supplier" in p.keys() else "",
+            "supplier_fpdr": _norm_date(_get(p, "supplier_fpdr")),
+            "supplier": _text(_get(p, "supplier")),
         })
-        cell = a["stages"].get(it["stage"])
+        cell = a["stages"].get(_text(it["stage"]).strip().upper())
         if cell is None:
             continue
         cell["total"] += 1
-        st = it["status"]
+        st = _text(it["status"]).strip().upper()
         if st == "APPROVED":
             cell["done"] += 1
         elif st == "SUBMITTED":
@@ -116,7 +169,7 @@ def summarize(store: Store, snap=None) -> list[dict]:
         a["rate"] = (a["total"] - a["open_total"]) / a["total"] if a["total"] else 0.0
         a["next_plan"] = min(a["plans"]) if a["plans"] else ""
         out.append(a)
-    out.sort(key=lambda x: (-x["open_total"], x["part_no"]))
+    out.sort(key=lambda x: (-x["open_total"], _text(x["part_no"])))
     return out
 
 
@@ -138,7 +191,7 @@ def _recount(a: dict) -> dict:
     plans = [r["plan"] for r in a["rows"] if r["plan"]]
     a["earliest_deadline"] = min(deadlines).isoformat() if deadlines else ""
     a["earliest_plan"] = min(plans) if plans else ""
-    a["rows"].sort(key=lambda r: (r["plan"] or "9999", r["part_no"]))
+    a["rows"].sort(key=lambda r: (r["plan"] or "9999", _text(r["part_no"])))
     return a
 
 
@@ -158,22 +211,22 @@ def summarize_items(store: Store, snap=None) -> list[dict]:
         p = procs.get(it["process_id"])
         if not p:
             continue
-        key = (it["stage"], (it["name"] or "").strip())
+        key = (_text(it["stage"]).strip().upper(), _text(it["name"]).strip())
         a = agg.setdefault(key, {
             "stage": key[0], "name": key[1],
             "total": 0, "done": 0, "open": 0,
             "rows": [], "all": [],
         })
-        approved = (it["status"] or "").strip().upper() == "APPROVED"
-        d = parse_date(it["deadline"] or "")
+        approved = _text(it["status"]).strip().upper() == "APPROVED"
+        d = parse_date(_text(it["deadline"]))
         plan = plan_of(it)[0]
-        part_no = (p["part_no"] or "").strip()
+        part_no = _text(_get(p, "part_no")).strip()
         row = {
-            "project": p["project"], "part_no": p["part_no"],
-            "part_name": p["part_name"] or p["part_desc"],
-            "rev_level": (p["rev_level"] if "rev_level" in p.keys() else "") or "",
+            "project": _text(_get(p, "project")), "part_no": _text(_get(p, "part_no")),
+            "part_name": _text(_get(p, "part_name")) or _text(_get(p, "part_desc")),
+            "rev_level": _text(_get(p, "rev_level")),
             "process_id": it["process_id"],
-            "pqa_process_no": (p["pqa_process_no"] if "pqa_process_no" in p.keys() else "") or "",
+            "pqa_process_no": _text(_get(p, "pqa_process_no")),
             "status": status_cn(it["status"]),
             "approved": approved,
             "deadline": d.isoformat() if d else "",
@@ -195,9 +248,10 @@ def _limit(item: dict, keep) -> dict:
     计数必须从「全部行」（含已完成）重新算：只数未完成行会让已完成恒为 0、
     总数变成未完成数。
     """
+    keep = _keep_set(keep)
     if keep is None:
         return item
-    allrows = [r for r in item["all"] if r["part_no"] in keep]
+    allrows = [r for r in item["all"] if _text(r["part_no"]) in keep]
     out = {**item, "all": allrows, "rows": [r for r in allrows if not r["approved"]]}
     return _recount(out)
 
@@ -205,6 +259,8 @@ def _limit(item: dict, keep) -> dict:
 def export_item_list(store: Store, stage: str, name: str, path: str, keep=None) -> str:
     """导出单个事项的未完成零件清单，可直接发给该事项的负责人。"""
     _load_openpyxl()
+    stage = _text(stage).strip().upper()
+    name = _text(name).strip()
     item = next((a for a in summarize_items(store)
                  if a["stage"] == stage and a["name"] == name), None)
     if item is None:
@@ -227,10 +283,10 @@ def export_item_list(store: Store, stage: str, name: str, path: str, keep=None) 
     ws.auto_filter.ref = f"A3:{last_col}{ws.max_row}"
     ws.row_dimensions[3].height = 30
     ws.row_dimensions[1].height = 22
-    ws["A1"] = head
+    ws["A1"] = _safe_cell(head)
     ws["A1"].font = Font(size=13, bold=True)
-    ws["A2"] = f"涉及 {item['total']} 个零件，已完成 {item['done']} 个，未完成 {item['open']} 个" \
-               f"　计划完成时间 {item['earliest_plan'] or '—'}"
+    ws["A2"] = _safe_cell(f"涉及 {item['total']} 个零件，已完成 {item['done']} 个，未完成 {item['open']} 个" \
+               f"　计划完成时间 {item['earliest_plan'] or '—'}")
     ws["A2"].font = Font(size=10, color="666666")
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     try:
@@ -246,13 +302,13 @@ def _sheet(wb, title, headers, rows, widths=None):
     """写一张表：表头加粗、列宽自适应、冻结首行。"""
     _load_openpyxl()
     ws = wb.create_sheet(title)
-    ws.append(headers)
+    ws.append([_safe_cell(h) for h in headers])
     for c in ws[1]:
         c.fill = HEADER_FILL
         c.font = HEADER_FONT
         c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
     for r in rows:
-        ws.append(r)
+        ws.append([_safe_cell(v) for v in r])
     for row in ws.iter_rows(min_row=2):
         for c in row:
             c.border = BORDER
@@ -277,22 +333,29 @@ def export(store: Store, path: str, keep=None) -> str:
     wb = Workbook()
     wb.remove(wb.active)
 
+    keep = _keep_set(keep)
     snap = snapshot(store)          # 两张表只读一遍，下面各张 sheet 都复用
     procs = list(snap[0])
     if keep is not None:
-        procs = [p for p in procs if p["part_no"] in keep]
+        procs = [p for p in procs if _text(_get(p, "part_no")) in keep]
     rows = []
     for p in procs:
+        # 老库可能缺列、字段可能为 None：统一走 _get/_text，不让整表导出崩掉
+        stage_cn = lambda key: STATUS_CN.get(_text(_get(p, key)), _text(_get(p, key)))
         rows.append([
-            p["project"], p["type"], p["part_no"], p["part_name"] or p["part_desc"],
-            p["rev_level"], p["orgaloc"], p["supplier"], p["complexity"], p["pqa_process_no"],
-            p["vrf"], p["tooling_launch"], p["supplier_fpdr"], p["is_validation"],
-            STATUS_CN.get(p["soco"], p["soco"]), STATUS_CN.get(p["svrf"], p["svrf"]),
-            STATUS_CN.get(p["desv"], p["desv"]), STATUS_CN.get(p["prov"], p["prov"]),
-            STATUS_CN.get(p["sisv"], p["sisv"]), STATUS_CN.get(p["pqag"], p["pqag"]),
-            STATUS_CN.get(p["sl"], p["sl"]),
-            p["soco_date"], p["svrf_date"], p["desv_date"], p["prov_date"],
-            p["sisv_date"], p["pqag_date"], p["sl_date"], p["fetched_at"],
+            _text(_get(p, "project")), _text(_get(p, "type")), _text(_get(p, "part_no")),
+            _text(_get(p, "part_name")) or _text(_get(p, "part_desc")),
+            _text(_get(p, "rev_level")), _text(_get(p, "orgaloc")),
+            _text(_get(p, "supplier")), _text(_get(p, "complexity")),
+            _text(_get(p, "pqa_process_no")),
+            _text(_get(p, "vrf")), _text(_get(p, "tooling_launch")),
+            _text(_get(p, "supplier_fpdr")), _text(_get(p, "is_validation")),
+            stage_cn("soco"), stage_cn("svrf"), stage_cn("desv"), stage_cn("prov"),
+            stage_cn("sisv"), stage_cn("pqag"), stage_cn("sl"),
+            _text(_get(p, "soco_date")), _text(_get(p, "svrf_date")),
+            _text(_get(p, "desv_date")), _text(_get(p, "prov_date")),
+            _text(_get(p, "sisv_date")), _text(_get(p, "pqag_date")),
+            _text(_get(p, "sl_date")), _text(_get(p, "fetched_at")),
         ])
     _sheet(wb, "项目总表",
            ["项目", "类型", "零件号", "零件名称", "版本", "Orgaloc", "供应商", "复杂度", "PQA 流程号",
@@ -326,7 +389,7 @@ def export(store: Store, path: str, keep=None) -> str:
 
     summary = summarize(store, snap)
     if keep is not None:
-        summary = [a for a in summary if a["part_no"] in keep]
+        summary = [a for a in summary if _text(a["part_no"]) in keep]
     header = ["项目", "零件号", "零件名称", "PQA 流程号"]
     for s in STAGES:
         header += [f"{s} 项数", f"{s} 已完成", f"{s} 未完成"]

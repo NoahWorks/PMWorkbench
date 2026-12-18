@@ -356,7 +356,9 @@ class CpkPage(QWidget):
         self.btn_go.clicked.connect(self._generate)
         self.btn_cancel = QPushButton("取消")
         self.btn_cancel.setEnabled(False)
-        self.btn_cancel.clicked.connect(self._cancel.set)
+        # 不能直接连 Event.set：clicked 会传 checked 布尔参数，set() 不接受参数，
+        # 点击只会抛 TypeError、取消事件永远置不上。走绑定方法吞掉该参数。
+        self.btn_cancel.clicked.connect(self._request_cancel)
         self.office_label = QLabel("")
         self.office_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.progress = QProgressBar()
@@ -559,8 +561,12 @@ class CpkPage(QWidget):
                 w.setAlignment((Qt.AlignmentFlag.AlignLeft if left else Qt.AlignmentFlag.AlignRight)
                                | Qt.AlignmentFlag.AlignVCenter)
                 if key in NUM_KEYS:
-                    top = 999 if key in INT_KEYS else 1e9
-                    w.setValidator(QDoubleValidator(0, top, 0 if key in INT_KEYS else 6, w))
+                    if key in INT_KEYS:
+                        w.setValidator(QDoubleValidator(0, 999, 0, w))
+                    else:
+                        # 正常值/上限/下限可以为负（如 -0.05 ~ 0.05），下限不能写死 0，
+                        # 否则负号根本输不进去；下限<上限由 service.validate 校验。
+                        w.setValidator(QDoubleValidator(-1e9, 1e9, 6, w))
                 if key == "char":
                     w.setPlaceholderText("如：第一次脱拔力")
                 elif key == "decimals":
@@ -1152,9 +1158,11 @@ class CpkPage(QWidget):
         self.result.setRowCount(0)
         self._results = []
         self.btn_go.setEnabled(False)
+        self.btn_cancel.setText("取消")
         self.btn_cancel.setEnabled(True)
         self.btn_open_dir.setEnabled(False)
         self.progress.setVisible(True)
+        self.progress_label.setVisible(True)
         self.progress.setValue(0)
         self.progress_label.setText(f"0 / {n_jobs}")
         self.res_summary.setText("生成中…")
@@ -1168,6 +1176,13 @@ class CpkPage(QWidget):
         self._run_work = work
         self._thread.done.connect(self._on_done, Qt.ConnectionType.QueuedConnection)
         self._thread.start()
+
+    def _request_cancel(self, _checked: bool = False):
+        """点「取消」：置取消事件（后台 run() 每份开始前检查），按钮进入等待态。"""
+        self._cancel.set()
+        self.btn_cancel.setEnabled(False)
+        self.btn_cancel.setText("正在取消…")
+        self.res_summary.setText("正在取消…（当前这份做完后停止）")
 
     def _set_progress(self, done: int, total: int, current: str):
         self.progress.setRange(0, total or 1)
@@ -1184,6 +1199,7 @@ class CpkPage(QWidget):
         work = getattr(self, "_run_work", None) or Path(tempfile.gettempdir())
         self.btn_go.setEnabled(True)
         self.btn_cancel.setEnabled(False)
+        self.btn_cancel.setText("取消")
         self.progress.setVisible(True)
         if err is not None:
             shutil.rmtree(work, ignore_errors=True)      # 失败同样要清掉临时目录
@@ -1354,8 +1370,11 @@ class CpkPage(QWidget):
             return
         out = Path(tempfile.mkdtemp(prefix="pmwb_rr_"))
         self._cancel.clear()
+        self.btn_cancel.setText("取消")
         self.btn_cancel.setEnabled(True)
         self.btn_go.setEnabled(False)       # 重跑期间不允许再发起整批生成
+        self.progress.setVisible(True)
+        self.progress_label.setVisible(True)
         self.res_summary.setText("重新生成中…")
         self._set_progress(0, 1, "重新生成 1 份")
         self._thread = Worker(run, {"base": {}, "items": [r.item]}, self._engine_ready(), out,
@@ -1384,9 +1403,13 @@ class CpkPage(QWidget):
         out = ctx.get("out") or Path(tempfile.gettempdir())
         if r is None:
             shutil.rmtree(out, ignore_errors=True)
+            self.btn_cancel.setEnabled(False)
+            self.btn_cancel.setText("取消")
+            self.btn_go.setEnabled(True)
             return
         self._cancel.clear()
         self.btn_cancel.setEnabled(False)
+        self.btn_cancel.setText("取消")
         self.btn_go.setEnabled(True)
         if err is not None:
             shutil.rmtree(out, ignore_errors=True)

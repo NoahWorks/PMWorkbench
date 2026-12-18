@@ -50,10 +50,21 @@ def left(wrap: bool = False) -> Alignment:
     return Alignment(horizontal="left", vertical="center", wrap_text=wrap)
 
 
+def guard_formula(cell) -> None:
+    """防公式注入：用户文本以 =、+、-、@（或前导空白后接这些符号）开头时，
+    强制按文本单元格保存，Excel 只显示原文、不当公式/DDE 执行。
+    数值类型不受影响；合法负数若以数值写入仍是数值。"""
+    v = cell.value
+    if isinstance(v, str) and v.lstrip(" \t\r\n")[:1] in ("=", "+", "-", "@", "|", "%"):
+        cell.data_type = "s"
+        cell.quotePrefix = True
+
+
 def title_band(ws: Worksheet, text: str, subtitle: str = "", last_col: int = 10) -> int:
     """第一行深蓝标题带，第二行浅色副标题；返回下一可用行号。"""
     ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=last_col)
     c = ws.cell(row=1, column=1, value=text)
+    guard_formula(c)
     c.font = font(20, True, WHITE)
     c.fill = fill(PRIMARY)
     c.alignment = Alignment(horizontal="left", vertical="center", indent=1)
@@ -61,6 +72,7 @@ def title_band(ws: Worksheet, text: str, subtitle: str = "", last_col: int = 10)
     if subtitle:
         ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=last_col)
         c = ws.cell(row=2, column=1, value=subtitle)
+        guard_formula(c)
         c.font = font(9.5, False, MUTED)
         c.alignment = Alignment(horizontal="left", vertical="center", indent=1)
         ws.row_dimensions[2].height = 20
@@ -74,6 +86,7 @@ def section(ws: Worksheet, row: int, text: str, last_col: int = 10,
     merge_to = last_col - 3 if note else last_col
     ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=merge_to)
     c = ws.cell(row=row, column=1, value=text)
+    guard_formula(c)
     c.font = font(12, True, PRIMARY)
     c.fill = fill(LIGHT)
     c.alignment = Alignment(horizontal="left", vertical="center", indent=1)
@@ -82,6 +95,7 @@ def section(ws: Worksheet, row: int, text: str, last_col: int = 10,
         for c in range(last_col - 2, last_col + 1):
             ws.cell(row=row, column=c).fill = fill(LIGHT)
         nc = ws.cell(row=row, column=last_col - 2, value=note)
+        guard_formula(nc)
         ws.merge_cells(start_row=row, start_column=last_col - 2,
                        end_row=row, end_column=last_col)
         nc.font = font(8.5, False, MUTED)
@@ -99,13 +113,20 @@ def kpi_cards(ws: Worksheet, row: int, items: list[tuple[str, str, str, str]],
         r = row + (idx // cards_per_row) * 2
         c0 = 1 + (idx % cards_per_row) * cols_per_card
         ws.merge_cells(start_row=r, start_column=c0, end_row=r, end_column=c0 + cols_per_card - 1)
+        # 有说明时数值只合并前两列，说明占其余列；否则说明格是 MergedCell 写不进去
+        value_end = c0 + 1 if (note and cols_per_card >= 3) else c0 + cols_per_card - 1
         ws.merge_cells(start_row=r + 1, start_column=c0,
-                       end_row=r + 1, end_column=c0 + cols_per_card - 1)
+                       end_row=r + 1, end_column=value_end)
+        if note and cols_per_card > 3:
+            ws.merge_cells(start_row=r + 1, start_column=c0 + 2,
+                           end_row=r + 1, end_column=c0 + cols_per_card - 1)
         lc = ws.cell(row=r, column=c0, value=label)
+        guard_formula(lc)
         lc.font = font(9, False, MUTED)
         lc.fill = fill(CARD)
         lc.alignment = Alignment(horizontal="left", vertical="bottom", indent=1)
         vc = ws.cell(row=r + 1, column=c0, value=value)
+        guard_formula(vc)
         vc.font = font(22, True, color)
         vc.fill = fill(CARD)
         vc.alignment = Alignment(horizontal="left", vertical="center", indent=1)
@@ -114,6 +135,7 @@ def kpi_cards(ws: Worksheet, row: int, items: list[tuple[str, str, str, str]],
         if note and cols_per_card >= 3:
             # 说明放在数值右侧同一行；2 列宽的卡片没有位置，直接省略
             nc = ws.cell(row=r + 1, column=c0 + 2, value=note)
+            guard_formula(nc)
             nc.font = font(8.5, False, MUTED)
             nc.fill = fill(CARD)
             nc.alignment = Alignment(horizontal="right", vertical="center")
@@ -130,6 +152,7 @@ def table(ws: Worksheet, row: int, headers: list[str], rows: list[list],
     """
     for j, h in enumerate(headers, start=1):
         c = ws.cell(row=row, column=j, value=h)
+        guard_formula(c)
         c.font = font(9.5, True, WHITE)
         c.fill = fill(PRIMARY)
         c.alignment = center(True)
@@ -141,6 +164,7 @@ def table(ws: Worksheet, row: int, headers: list[str], rows: list[list],
         for j in range(1, len(headers) + 1):
             v = rowvals[j - 1] if j - 1 < len(rowvals) else ""
             c = ws.cell(row=r, column=j, value=v)
+            guard_formula(c)
             c.font = font(9.5)
             c.fill = fill(band)
             c.border = BORDER
@@ -214,28 +238,30 @@ def polish_workbook(wb, sheet_titles: dict[str, str] | None = None,
     for ws in wb.worksheets:
         max_col = ws.max_column or 1
         max_row = ws.max_row or 1
-        header_row = max(1, min(header_row, max_row))
+        hr = max(1, min(header_row, max_row))   # 每张表独立算，不能改掉入参影响下一张表
         for c in range(1, max_col + 1):
-            cell = ws.cell(row=header_row, column=c)
+            cell = ws.cell(row=hr, column=c)
             if cell.value is None:
                 continue
+            guard_formula(cell)   # 旧导出里混入的用户文本同样不能变成公式
             cell.font = font(9.5, True, WHITE)
             cell.fill = fill(PRIMARY)
             cell.alignment = center(True)
             cell.border = BORDER
-        ws.row_dimensions[header_row].height = 28
-        for r in range(header_row + 1, max_row + 1):
-            band = ZEBRA if (r - header_row) % 2 == 0 else WHITE
+        ws.row_dimensions[hr].height = 28
+        for r in range(hr + 1, max_row + 1):
+            band = ZEBRA if (r - hr) % 2 == 0 else WHITE
             for c in range(1, max_col + 1):
                 cell = ws.cell(row=r, column=c)
                 if cell.value is None and not cell.has_style:
                     continue
+                guard_formula(cell)
                 cell.font = font(9.5)
                 cell.fill = fill(band)
                 cell.border = BORDER
                 cell.alignment = left(True)
-        ws.freeze_panes = ws.cell(row=header_row + 1, column=1)
-        ws.auto_filter.ref = f"A{header_row}:{get_column_letter(max_col)}{max_row}"
+        ws.freeze_panes = ws.cell(row=hr + 1, column=1)
+        ws.auto_filter.ref = f"A{hr}:{get_column_letter(max_col)}{max_row}"
         ws.page_setup.orientation = "landscape"
         ws.page_setup.paperSize = ws.PAPERSIZE_A4
         ws.sheet_properties.pageSetUpPr.fitToPage = True

@@ -92,11 +92,14 @@ class FirstRunDialog(QDialog):
         self.path_edit.setPlaceholderText("选择资料储存位置，如：D:\\PMWorkbench 数据")
         browse = QPushButton("浏览…")
         browse.clicked.connect(self._browse)
+        # 改了输入就撤掉上次的红框/错误提示，否则改对了还是一片红，用户以为仍不可用
+        self.path_edit.textChanged.connect(self._clear_path_error)
         path_row.addWidget(self.path_edit, 1)
         path_row.addWidget(browse)
         layout.addLayout(path_row)
 
         self.err_label = QLabel("")
+        self.err_label.setTextFormat(Qt.TextFormat.PlainText)
         self.err_label.setStyleSheet(
             f"color: {C['danger']}; font-size: {FS['caption']}px; border: none;")
         self.err_label.setVisible(False)
@@ -120,26 +123,37 @@ class FirstRunDialog(QDialog):
         if path:
             self.path_edit.setText(path)
 
+    def _clear_path_error(self, *_args):
+        self.path_edit.setStyleSheet("")
+        self.err_label.setVisible(False)
+
+    def _mark_path_error(self, message: str):
+        # 只写 border-color 时边框粗细/样式要靠全局 QSS 兜底，不同平台表现不一；
+        # 这里写全 border，红框一定看得见（其余底色/圆角仍走全局样式）
+        self.path_edit.setStyleSheet(f"border: 1px solid {C['danger']};")
+        self.err_label.setText(message)
+        self.err_label.setVisible(True)
+
     def _confirm(self):
         text = self.path_edit.text().strip()
         if not text:
-            self.path_edit.setStyleSheet(f"border-color: {C['danger']};")
-            self.err_label.setText("请先选择资料储存位置")
-            self.err_label.setVisible(True)
+            self._mark_path_error("请先选择资料储存位置")
             self.path_edit.setFocus()
             return
+        # 手输相对路径必须先转绝对路径再保存：相对路径按当前工作目录解析，
+        # 下次从别的快捷方式/目录启动就会指向另一个文件夹，数据像丢了一样
+        target = Path(text).expanduser()
+        if not target.is_absolute():
+            target = (Path.cwd() / target).resolve()
         # 选完就校验「能创建、能写入」：不通过只提示原因并让用户重选，不退出软件
-        problem = check_dir(text)
+        problem = check_dir(target)
         if problem is not None:
-            self.path_edit.setStyleSheet(f"border-color: {C['danger']};")
-            self.err_label.setText(f"该位置不可用：{problem}")
-            self.err_label.setVisible(True)
+            self._mark_path_error(f"该位置不可用：{problem}")
             Msg.warn(self, "无法使用该位置",
-                     f"所选位置不可用：\n{text}\n\n原因：{problem}\n\n"
+                     f"所选位置不可用：\n{target}\n\n原因：{problem}\n\n"
                      "请重新选择一个可以创建文件夹、并且可以写入的位置。")
             return
-        self.path_edit.setStyleSheet("")
-        self.err_label.setVisible(False)
-        self.root_path = Path(text)
+        self._clear_path_error()
+        self.root_path = target
         self.fill_demo = self.demo_check.isChecked()
         self.accept()

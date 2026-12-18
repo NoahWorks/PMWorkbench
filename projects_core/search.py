@@ -26,6 +26,8 @@ class FileHits:
 class SearchService:
     #: 每个项目最多记下多少个命中文件的路径（只为在文件树里标出来，不必全记）
     MAX_PATHS = 500
+    #: 最多保留多少个项目的命中记录，避免宽泛查询把内存/界面拖垮
+    MAX_HIT_PROJECTS = 500
     #: 卡片上展示几个文件名
     SAMPLES = 3
 
@@ -44,6 +46,8 @@ class SearchService:
         只在文件名上命中的项目在后（按命中文件数从多到少）。
         """
         expr = build_match_expr(query)
+        if not expr and (query or "").strip():
+            return [], {}                     # 纯标点等无有效词的查询：空结果，不是全部
         if expr:
             projects = self.db.search_projects_fts(expr)
         else:
@@ -57,21 +61,29 @@ class SearchService:
         if expr:
             known = {p.id for p in projects}
             extra: dict[int, Project] = {}
+            rejected: set[int] = set()        # 不存在/被过滤/超上限的项目，不留 hits
             for r in self.db.search_file_rows(expr):
                 pid = r["project_id"]
+                if pid in rejected:
+                    continue
+                if pid not in known and pid not in extra:
+                    p = self.db.get_project(pid)
+                    if p is None or (status and p.status != status) \
+                            or (customer and p.customer != customer):
+                        rejected.add(pid)
+                        continue
+                    if pid not in hits and len(hits) >= self.MAX_HIT_PROJECTS:
+                        rejected.add(pid)
+                        continue
+                    extra[pid] = p
+                if pid not in hits and len(hits) >= self.MAX_HIT_PROJECTS:
+                    continue                  # hits 项目总数有上限
                 h = hits.setdefault(pid, FileHits())
                 h.count += 1
                 if len(h.paths) < self.MAX_PATHS:
                     h.paths.append(r["rel_path"])
                 if len(h.samples) < self.SAMPLES:
                     h.samples.append(r["filename"])
-                if pid not in known and pid not in extra:
-                    p = self.db.get_project(pid)
-                    if p is None:
-                        continue
-                    if (status and p.status != status) or (customer and p.customer != customer):
-                        continue
-                    extra[pid] = p
             projects += sorted(extra.values(), key=lambda p: -hits[p.id].count)
         return projects, hits
 

@@ -89,11 +89,13 @@ def _nodes_for_slot(slot: str, projects, settings, today: date) -> list[dict]:
         dl = m.get("days_left")
         if dl is None:
             continue
+        # reminder_days 是上限：午间 1~3、晚间 4~7 都不得超过它（晚间原有
+        # days>7 时放宽到 days 的行为保留）；早间逾期/今天不受上限影响。
         if slot == "morning" and dl <= 0:
             out.append(m)
-        elif slot == "noon" and 1 <= dl <= 3:
+        elif slot == "noon" and 1 <= dl <= min(3, days):
             out.append(m)
-        elif slot == "evening" and 4 <= dl <= max(7, days):
+        elif slot == "evening" and 4 <= dl <= max(7, days) and dl <= days:
             out.append(m)
     return out
 
@@ -202,15 +204,20 @@ def send(kind: str, url: str, text: str, timeout: float = 10.0) -> tuple[bool, s
 
 
 def _parse_bot(raw: str) -> tuple[bool, str]:
-    """企业微信 / 钉钉在 HTTP 200 里用 errcode 表示业务错误。"""
+    """企业微信 / 钉钉在 HTTP 200 里用 errcode 表示业务错误。
+
+    非 JSON、非对象或缺状态码都判失败：无法确认送达时不能当成功，
+    否则会记成已推、当天不再重试。
+    """
     try:
         data = json.loads(raw)
     except ValueError:
-        return True, ""
-    if isinstance(data, dict):
-        code = data.get("errcode", data.get("errCode", 0))
-        if code not in (0, "0", None):
-            return False, str(data.get("errmsg") or data.get("errMsg") or f"errcode={code}")
+        return False, "推送服务返回的不是有效 JSON"
+    if not isinstance(data, dict) or ("errcode" not in data and "errCode" not in data):
+        return False, "推送服务响应缺少状态码"
+    code = data.get("errcode", data.get("errCode"))
+    if code not in (0, "0"):
+        return False, str(data.get("errmsg") or data.get("errMsg") or f"errcode={code}")
     return True, ""
 
 
@@ -218,8 +225,10 @@ def _parse_pushplus(raw: str) -> tuple[bool, str]:
     try:
         data = json.loads(raw)
     except ValueError:
-        return True, ""
-    if isinstance(data, dict) and data.get("code") not in (200, "200", None):
+        return False, "PushPlus 返回的不是有效 JSON"
+    if not isinstance(data, dict) or "code" not in data:
+        return False, "PushPlus 响应缺少状态码"
+    if data.get("code") not in (200, "200"):
         return False, str(data.get("msg") or f"code={data.get('code')}")
     return True, ""
 
@@ -228,8 +237,10 @@ def _parse_serverchan(raw: str) -> tuple[bool, str]:
     try:
         data = json.loads(raw)
     except ValueError:
-        return True, ""
-    if isinstance(data, dict) and data.get("code") not in (0, "0", None):
+        return False, "Server酱返回的不是有效 JSON"
+    if not isinstance(data, dict) or "code" not in data:
+        return False, "Server酱响应缺少状态码"
+    if data.get("code") not in (0, "0"):
         return False, str(data.get("message") or f"code={data.get('code')}")
     return True, ""
 
@@ -304,8 +315,7 @@ def push_due(root, settings, today: date | None = None, now: datetime | None = N
         nodes = [m for m in _nodes_for_slot(key, projects, settings, today)
                  if _node_key(m) not in sent_today]
         if not nodes:
-            slots[key] = {"ids": [], "at": now.strftime("%H:%M")}
-            continue
+            continue                          # 空时段不标记，稍后出现节点仍可发
         ok, err = send(kind, url, format_slot(key, nodes, today))
         if not ok:
             return sent, f"{SLOT_LABEL[key]}推送失败：{err}"
@@ -313,11 +323,12 @@ def push_due(root, settings, today: date | None = None, now: datetime | None = N
         sent_today.update(ids)
         slots[key] = {"ids": ids, "at": now.strftime("%H:%M")}
         sent += 1
+        # 每时段成功即落盘：后续时段失败提前返回时，已发的不会重复发送
+        try:
+            dump_json(_record_path(root), record)
+        except OSError:
+            pass                              # 记录写不进去最多下次再补推
 
-    try:
-        dump_json(_record_path(root), record)
-    except OSError:
-        pass                                  # 记录写不进去最多下次再补推
     return sent, ""
 
 

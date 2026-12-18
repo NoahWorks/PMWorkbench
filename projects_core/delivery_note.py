@@ -114,6 +114,16 @@ def _ensure_rows(ws, need: int) -> int:
     return NOTE_ROW + extra
 
 
+def _guard(cell):
+    """防公式注入：用户文本以 =、+、-、@ 等开头时强制按文本保存，不当公式执行。
+    模板原有公式格不经过这里，不受影响。"""
+    v = cell.value
+    if isinstance(v, str) and v.lstrip(" \t\r\n")[:1] in ("=", "+", "-", "@", "|", "%"):
+        cell.data_type = "s"
+        cell.quotePrefix = True
+    return cell
+
+
 def _num(v):
     if v in (None, ""):
         return None
@@ -140,7 +150,9 @@ def fill_workbook(ship: dict, template: Path, out_xlsx: Path, customer: str = ""
 
     # ---------- 表头 ----------
     ws["C1"] = (customer or ship.get("customer") or "").strip()
+    _guard(ws["C1"])
     ws["C2"] = fmt_date(ship.get("actual_date") or ship.get("plan_date"))
+    _guard(ws["C2"])
 
     # ---------- 明细 ----------
     for i, it in enumerate(items):
@@ -156,6 +168,8 @@ def fill_workbook(ship: dict, template: Path, out_xlsx: Path, customer: str = ""
         ws.cell(r, 9).value = str(it.get("po_no") or "").strip()
         ws.cell(r, 10).value = str(it.get("sample_status") or "").strip()
         ws.cell(r, 11).value = fmt_date(it.get("prod_date"))
+        for c in range(1, 12):
+            _guard(ws.cell(r, c))
 
     # 清空多余明细行（只清内容，保留边框）
     for r in range(FIRST_ROW + len(items), note_row):
@@ -169,6 +183,8 @@ def fill_workbook(ship: dict, template: Path, out_xlsx: Path, customer: str = ""
     a_text = str(ws[a_sign].value or "")
     ws[a_sign] = re.sub(r"([:：])\s*\d{4}\s*[./-]\s*\d{1,2}\s*[./-]\s*\d{1,2}\s*$", r"\1", a_text)
     ws[f"B{sign_row}"] = fmt_date(ship.get("actual_date") or ship.get("plan_date"))
+    _guard(ws[a_sign])
+    _guard(ws[f"B{sign_row}"])
 
     # ---------- 打印设置：A4 横向 ----------
     ws.page_setup.paperSize = ws.PAPERSIZE_A4
@@ -200,7 +216,8 @@ def render(ship: dict, template: Path, out_dir: Path, soffice: str | None,
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    base = f"{ship.get('id') or 'DN'}_{stamp}"
+    sid = re.sub(r'[\\/:*?"<>|\r\n]', "_", str(ship.get('id') or 'DN')).strip(" .") or "DN"
+    base = f"{sid}_{stamp}"
     xlsx = out_dir / f"{base}.xlsx"
     pdf = out_dir / f"{base}.pdf"
     fill_workbook(ship, template, xlsx, customer=customer)

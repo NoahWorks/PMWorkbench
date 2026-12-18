@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import json
+from html import escape
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -131,7 +132,7 @@ def fdpr_html(fpdr: str, d, color: str) -> str:
         tail = (" · 逾期 %d 天" % -d) if d < 0 else (" · 今天" if d == 0 else " · 还有 %d 天" % d)
     join = lambda text: text.replace(" ", NB)
     return (f' {NB}·{NB}<span style="color:{C["text_sub"]}">FDPR{NB}</span>'
-            f'<span style="color:{color}; font-weight:700">{fpdr}</span>'
+            f'<span style="color:{color}; font-weight:700">{escape(str(fpdr))}</span>'
             f'<span style="color:{C["text_sub"]}">{join(tail)}</span>')
 
 
@@ -181,6 +182,7 @@ class SrmSettingsDialog(QDialog):
         self.btn_test.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_test.clicked.connect(self._test_login)
         self.lb_test = QLabel("")
+        self.lb_test.setTextFormat(Qt.TextFormat.PlainText)   # 报错原文不能按富文本解析
         self.lb_test.setStyleSheet(f"font-size: 12px; color: {C['text_sub']};")
         tl.addWidget(self.btn_test)
         tl.addWidget(self.lb_test, 1)
@@ -237,8 +239,10 @@ class SrmSettingsDialog(QDialog):
         self.btn_test.setEnabled(False)
         self._set_test("正在验证账号…", C["text_sub"])
         self._test_worker = Worker(lambda: ValeoClient(user, pwd, 0.2).login())
-        self._test_worker.done.connect(self._on_tested)
-        self._test_worker.finished.connect(self._on_test_finished)
+        # 显式排队到界面线程，不依赖自动连接的推断
+        self._test_worker.done.connect(self._on_tested, Qt.ConnectionType.QueuedConnection)
+        self._test_worker.finished.connect(self._on_test_finished,
+                                           Qt.ConnectionType.QueuedConnection)
         self._test_worker.start()
     def _on_test_finished(self):
         self._test_worker = None
@@ -359,6 +363,7 @@ class SrmPage(QWidget):
         self.lb_open.setAlignment(Qt.AlignmentFlag.AlignVCenter)
         head.addWidget(self.lb_open)
         self.lb_state = QLabel("")
+        self.lb_state.setTextFormat(Qt.TextFormat.PlainText)
         self.lb_state.setStyleSheet(f"color:{C['text_sub']}; font-size:12px; margin-left:10px;")
         # 这行文字随同步数据变长（零件数、事项数、未完成数），窄窗口下会顶到进度条上。
         # 让布局按可用宽度分配，再按实际宽度截断加省略号，完整内容放悬停。
@@ -430,6 +435,7 @@ class SrmPage(QWidget):
         self.ck_open.setChecked(True)
         self.ck_open.stateChanged.connect(self._fill_parts)
         self.lb_stat = QLabel("")
+        self.lb_stat.setTextFormat(Qt.TextFormat.PlainText)   # 状态文字含零件号等用户数据
         self.lb_stat.setStyleSheet(f"color:{C['text_sub']}; font-size:12px;")
         self.lb_stat.setFixedWidth(230)          # 定宽 + 省略号，长文字不会把搜索框挤扁或溢出窗口
         self.lb_stat.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -448,6 +454,7 @@ class SrmPage(QWidget):
         filt.addWidget(self.btn_changes)
         # Valeo FDPR 的来源文件与导入时间：这一列不是门户数据，得能看出它是哪份表、什么时候导的
         self.lb_uis_src = QLabel("")
+        self.lb_uis_src.setTextFormat(Qt.TextFormat.PlainText)   # 含导入文件名
         self.lb_uis_src.setStyleSheet(f"color:{C['text_faint']}; font-size:12px; border:none;")
         self.lb_uis_src.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.lb_uis_src.setMaximumWidth(300)
@@ -1064,6 +1071,8 @@ class SrmPage(QWidget):
         stage, name = key
         a = next((x for x in self._items if x["stage"] == stage and x["name"] == name), None)
         if a:
+            # 事项名是门户数据：切回纯文本，避免沿用明细标题的富文本格式被当标签解析
+            self.lb_detail.setTextFormat(Qt.TextFormat.PlainText)
             self.lb_detail.setText(f"{name}（未完成 {a['open']} 个零件）")
 
     def export_selected_item(self):
@@ -1129,9 +1138,10 @@ class SrmPage(QWidget):
         total_n = len(rows)
         if want:
             rows = [it for it in rows if it["stage"] == want]
-        title = name
+        # 标题是富文本（带 FDPR 彩色片段）：零件名/阶段等用户数据拼入前先转义
+        title = escape(name)
         if want:
-            title += f" · {want}（{len(rows)}/{total_n} 项）"
+            title += f" · {escape(want)}（{len(rows)}/{total_n} 项）"
         else:
             title += f"（{total_n} 项）"
         if a and a.get("supplier_fpdr"):
@@ -1519,10 +1529,11 @@ class SrmPage(QWidget):
         w = Worker(self._fetch, d.user, self.cfg.secret(), d.delay_seconds,
                    reuse, d.workers, cancel=ev, only_parts=only_parts)
         w.bind_progress()
-        w.progress.connect(self._on_progress)
-        w.done.connect(self._on_fetched)
-        # QThread.finished 必须接到绑定方法：接到 lambda 等同直接连接，回调会留在子线程里执行
-        w.finished.connect(self._drop_worker)
+        # 回调接绑定方法并显式排队到界面线程：接 lambda/闭包等同直接连接，
+        # 回调会留在子线程里改界面
+        w.progress.connect(self._on_progress, Qt.ConnectionType.QueuedConnection)
+        w.done.connect(self._on_fetched, Qt.ConnectionType.QueuedConnection)
+        w.finished.connect(self._drop_worker, Qt.ConnectionType.QueuedConnection)
         self._workers.append(w)
         w.start()
 

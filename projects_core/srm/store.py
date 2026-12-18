@@ -6,7 +6,8 @@ import sqlite3
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from .client import ProcessRow, ProcessDetail, StageItem
+from .client import (ProcessRow, ProcessDetail, StageItem,
+                     SIGNATURE_FIELDS, process_signature)
 from . import changes as changes_mod
 from .. import trash
 
@@ -65,6 +66,36 @@ CREATE TABLE IF NOT EXISTS meta (
 CREATE INDEX IF NOT EXISTS idx_item_process ON pqa_item(process_id);
 CREATE INDEX IF NOT EXISTS idx_proc_part ON pqa_process(part_no);
 """
+
+
+def _text(value) -> str:
+    """落库文本归一：None 转空串，整数 / 整数型浮点转数字串，日期转 ISO。
+
+    门户抓来的都是字符串，但老库、回收站恢复、外部调用可能带 None 或数字；
+    原样落库会让后续比较、排序、导出在类型上互相打架。
+    """
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    return str(value)
+
+
+def _stage_value(mapping, key: str) -> str:
+    """按阶段名取 stageId / 阶段日期，键名大小写不敏感（SoCo 与 soco 等价）。"""
+    if not isinstance(mapping, dict):
+        return ""
+    if key in mapping:
+        return _text(mapping[key]).strip()
+    upper = key.upper()
+    for k, v in mapping.items():
+        if str(k).strip().upper() == upper:
+            return _text(v).strip()
+    return ""
 
 
 class StoreWriteError(RuntimeError):
@@ -135,12 +166,16 @@ class Store:
     # ---- meta ----
     def set_meta(self, key: str, value: str):
         self.conn.execute("INSERT INTO meta(key,value) VALUES(?,?) "
-                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                          (_text(key), _text(value)))
         self.conn.commit()
 
     def get_meta(self, key: str, default: str = "") -> str:
-        row = self.conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
-        return row["value"] if row else default
+        row = self.conn.execute("SELECT value FROM meta WHERE key=?",
+                                (_text(key),)).fetchone()
+        if not row or row["value"] is None:
+            return default
+        return _text(row["value"])
 
     # ---- 写入 ----
     def save(self, rows: list[ProcessRow], details: dict[str, ProcessDetail],
@@ -158,25 +193,34 @@ class Store:
         - 任何一步出错都整体回滚：数据库保持写入前的样子，并抛 StoreWriteError（中文原因）。
         """
         now = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+        # 详情 / 事项表的键统一成字符串流程号：调用方用整数键时也能对上
+        details = {_text(k).strip(): v for k, v in (details or {}).items()}
+        items = {_text(k).strip(): v for k, v in (items or {}).items()}
+        rows = list(rows or [])
         proc_n = item_n = 0
         cur = self.conn.cursor()
         cur.execute("SAVEPOINT srm_sync")
         try:
             before_change_snapshot = changes_mod.snapshot(cur)
             for r in rows:
+                pid = _text(getattr(r, "process_id", "")).strip()
                 # 抓取失败的零件不在 details 里：整行跳过，保留上次的零件名 / 阶段日期，
                 # 不能拿空对象覆盖（曾导致取消一次同步就把字段写成空串）
-                if r.process_id not in details:
+                if pid not in details:
                     continue
-                d = details[r.process_id]
+                if not pid:
+                    raise ValueError("零件的流程号为空，详情数据不完整")
+                d = details[pid]
                 if d is None:
-                    raise ValueError(f"零件 {r.part_no or r.process_id} 的详情数据不完整")
+                    raise ValueError(f"零件 {getattr(r, 'part_no', '') or pid} 的详情数据不完整")
+                stage_ids = getattr(r, "stage_ids", None)
+                stage_dates = getattr(d, "stage_dates", None)
                 # 先把库里现有的手填值备份到独立的手填表（该表不随同步删除）
                 cur.execute(
                     "INSERT OR REPLACE INTO pqa_item_manual "
                     "(process_id, stage, item_id, seq, plan_date) "
                     "SELECT process_id, stage, item_id, seq, plan_date FROM pqa_item "
-                    "WHERE process_id=? AND IFNULL(plan_date,'')<>''", (r.process_id,))
+                    "WHERE process_id=? AND IFNULL(plan_date,'')<>''", (pid,))
                 cur.execute("""
                     INSERT INTO pqa_process (
                         process_id, project, type, part_no, part_desc, rev_level, orgaloc, supplier,
@@ -204,20 +248,25 @@ class Store:
                         prov_id=excluded.prov_id, sisv_id=excluded.sisv_id, pqag_id=excluded.pqag_id,
                         sl_id=excluded.sl_id, fetched_at=excluded.fetched_at
                 """, (
-                    r.process_id, r.project, r.type, r.part_no, r.part_desc, r.rev_level,
-                    r.orgaloc, r.supplier, r.vrf, r.tooling_launch, r.supplier_fpdr, r.is_validation,
-                    r.soco, r.svrf, r.desv, r.prov, r.sisv, r.pqag, r.sl,
-                    d.pqa_process_no, d.part_name, d.has_electronics, d.segment_code, d.complexity,
-                    d.stage_dates.get("SoCo", ""), d.stage_dates.get("SVRF", ""),
-                    d.stage_dates.get("DESV", ""), d.stage_dates.get("PROV", ""),
-                    d.stage_dates.get("SISV", ""), d.stage_dates.get("PQAG", ""),
-                    d.stage_dates.get("SL", ""),
-                    r.stage_ids.get("SoCo", ""), r.stage_ids.get("SVRF", ""), r.stage_ids.get("DESV", ""),
-                    r.stage_ids.get("PROV", ""), r.stage_ids.get("SISV", ""), r.stage_ids.get("PQAG", ""),
-                    r.stage_ids.get("SL", ""), now,
+                    pid,
+                    *(_text(getattr(r, name, "")).strip() for name in (
+                        "project", "type", "part_no", "part_desc", "rev_level", "orgaloc",
+                        "supplier", "vrf", "tooling_launch", "supplier_fpdr", "is_validation",
+                        "soco", "svrf", "desv", "prov", "sisv", "pqag", "sl")),
+                    *(_text(getattr(d, name, "")).strip() for name in (
+                        "pqa_process_no", "part_name", "has_electronics", "segment_code",
+                        "complexity")),
+                    *(_stage_value(stage_dates, key) for key in (
+                        "SoCo", "SVRF", "DESV", "PROV", "SISV", "PQAG", "SL")),
+                    *(_stage_value(stage_ids, key) for key in (
+                        "SoCo", "SVRF", "DESV", "PROV", "SISV", "PQAG", "SL")),
+                    now,
                 ))
                 proc_n += 1
-                stages = items.get(r.process_id) or {}
+                stages = items.get(pid) or {}
+                if not isinstance(stages, dict):
+                    raise ValueError(
+                        f"零件 {getattr(r, 'part_no', '') or pid} 的事项数据格式不正确")
                 if not stages:
                     # 本次没有抓到任何阶段（数据没变的零件）：不动它的明细，保留原有事项
                     continue
@@ -229,20 +278,27 @@ class Store:
                 loose_groups: dict[tuple, list[str]] = {}
                 for row in cur.execute(
                         "SELECT stage, item_id, seq, plan_date FROM pqa_item_manual "
-                        "WHERE process_id=?", (r.process_id,)).fetchall():
-                    manual[(row["stage"], row["item_id"], row["seq"])] = row["plan_date"]
-                    if row["item_id"]:
-                        loose_groups.setdefault((row["stage"], row["item_id"]), []).append(
-                            row["plan_date"])
+                        "WHERE process_id=?", (pid,)).fetchall():
+                    m_stage = _text(row["stage"]).strip().upper()
+                    m_item = _text(row["item_id"]).strip()
+                    m_seq = _text(row["seq"]).strip()
+                    m_plan = _text(row["plan_date"]).strip()
+                    manual[(m_stage, m_item, m_seq)] = m_plan
+                    if m_item:
+                        loose_groups.setdefault((m_stage, m_item), []).append(m_plan)
                 loose = {k: v[0] for k, v in loose_groups.items() if len(v) == 1}
+                # 阶段名统一大写：外部传 "desv" 时不能存成与汇总口径不一致的阶段
+                stages = {_text(stage).strip().upper(): its
+                          for stage, its in stages.items()}
                 # 本次每个（阶段+事项编号）出现几次：超过一次就不能靠兜底猜
                 appear: dict[tuple, int] = {}
                 for stage, its in stages.items():
                     if not isinstance(its, (list, tuple)):
                         continue
                     for it in its:
-                        if getattr(it, "item_id", ""):
-                            key = (stage, it.item_id)
+                        item_id = _text(getattr(it, "item_id", "")).strip()
+                        if item_id:
+                            key = (stage, item_id)
                             appear[key] = appear.get(key, 0) + 1
                 # 只重写本次真正抓到、且已确认的阶段；未确认的阶段（页面正常但没能确认
                 # 有没有事项）与没抓到的阶段一样保留原有事项（不再整段删除）
@@ -250,26 +306,33 @@ class Store:
                     if getattr(its, "confirmed", True) is False:
                         continue
                     cur.execute("DELETE FROM pqa_item WHERE process_id=? AND stage=?",
-                                (r.process_id, stage))
+                                (pid, stage))
                 for stage, its in stages.items():
                     if not isinstance(its, (list, tuple)):
                         raise ValueError(
-                            f"零件 {r.part_no or r.process_id} 的 {stage} 阶段数据格式不正确")
+                            f"零件 {getattr(r, 'part_no', '') or pid} 的 {stage} 阶段数据格式不正确")
                     if getattr(its, "confirmed", True) is False:
                         continue
                     for it in its:
-                        plan = manual.get((stage, it.item_id, it.seq))
-                        if plan is None and it.item_id:
-                            key = (stage, it.item_id)
+                        item_id = _text(getattr(it, "item_id", "")).strip()
+                        seq = _text(getattr(it, "seq", "")).strip()
+                        plan = manual.get((stage, item_id, seq))
+                        if plan is None and item_id:
+                            key = (stage, item_id)
                             if key in loose and appear.get(key, 0) == 1:
                                 plan = loose[key]
                         cur.execute("""INSERT OR REPLACE INTO pqa_item
                             (item_id, process_id, stage, seq, name, performed_at, status, action_date,
                              deadline, plan_date, url, fetched_at)
                             VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-                                    (it.item_id, r.process_id, stage, it.seq, it.name,
-                                     it.performed_at, it.status, it.action_date, it.deadline,
-                                     plan or "", getattr(it, "url", "") or "", now))
+                                    (item_id, pid, stage, seq,
+                                     _text(getattr(it, "name", "")).strip(),
+                                     _text(getattr(it, "performed_at", "")).strip(),
+                                     _text(getattr(it, "status", "")).strip(),
+                                     _text(getattr(it, "action_date", "")).strip(),
+                                     _text(getattr(it, "deadline", "")).strip(),
+                                     _text(plan).strip(),
+                                     _text(getattr(it, "url", "")).strip(), now))
                         item_n += 1
             cur.execute("INSERT INTO meta(key,value) VALUES('last_fetch',?) "
                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (now,))
@@ -294,18 +357,21 @@ class Store:
 
     # ---- 读取 ----
     def signatures(self) -> dict[str, tuple]:
-        """上次抓到的指纹表，用于增量同步：指纹一致就跳过明细抓取。"""
+        """上次抓到的指纹表，用于增量同步：指纹一致就跳过明细抓取。
+
+        与 ValeoClient.signature 共用 process_signature：字段表、阶段 ID
+        全量输出与类型归一完全一致，同一零件两边算出的指纹必然可比。
+        """
         out: dict[str, tuple] = {}
         for row in self.conn.execute("SELECT * FROM pqa_process"):
-            # 键名要与 client.signature() 里的 stage_ids 完全一致（SoCo / SVRF / DESV / ...）
-            ids = tuple(sorted((name, row[col + "_id"] or "") for col, name in (
-                ("soco", "SoCo"), ("svrf", "SVRF"), ("desv", "DESV"), ("prov", "PROV"),
-                ("sisv", "SISV"), ("pqag", "PQAG"), ("sl", "SL"))))
-            out[row["process_id"]] = (
-                row["project"], row["type"], row["part_no"], row["rev_level"], row["vrf"],
-                row["tooling_launch"], row["supplier_fpdr"], row["is_validation"],
-                row["soco"], row["svrf"], row["desv"], row["prov"], row["sisv"],
-                row["pqag"], row["sl"], ids)
+            keys = set(row.keys())
+            values = {name: (row[name] if name in keys else "")
+                      for name in SIGNATURE_FIELDS}
+            ids = {name: (row[col + "_id"] if col + "_id" in keys else "")
+                   for col, name in (("soco", "SoCo"), ("svrf", "SVRF"),
+                                     ("desv", "DESV"), ("prov", "PROV"),
+                                     ("sisv", "SISV"), ("pqag", "PQAG"), ("sl", "SL"))}
+            out[_text(row["process_id"]).strip()] = process_signature(values, ids)
         return out
 
     def processes(self) -> list[sqlite3.Row]:
@@ -315,7 +381,7 @@ class Store:
         """明细里还没有门户地址的零件（老版本同步的数据要补抓一次）。"""
         rows = self.conn.execute(
             "SELECT DISTINCT process_id FROM pqa_item WHERE IFNULL(url,'')=''")
-        return {r["process_id"] for r in rows}
+        return {_text(r["process_id"]).strip() for r in rows}
 
     def stage_ids(self, process_id: str) -> dict[str, str]:
         """该零件各阶段的 stageId（门户阶段页地址要用）。"""
@@ -324,13 +390,13 @@ class Store:
             "FROM pqa_process WHERE process_id=?", (process_id,)).fetchone()
         if not row:
             return {}
-        return {k: (row[k] or "") for k in
+        return {k: _text(row[k]).strip() for k in
                 ("soco_id", "svrf_id", "desv_id", "prov_id", "sisv_id", "pqag_id", "sl_id")}
 
     def items(self, process_id: str | None = None) -> list[sqlite3.Row]:
         if process_id:
             return self.conn.execute("SELECT * FROM pqa_item WHERE process_id=? ORDER BY stage, CAST(seq AS INTEGER)",
-                                     (process_id,)).fetchall()
+                                     (_text(process_id).strip(),)).fetchall()
         return self.conn.execute("SELECT * FROM pqa_item ORDER BY process_id, stage, CAST(seq AS INTEGER)").fetchall()
 
     def set_plan_date(self, process_id: str, stage: str, item_id: str, seq: str, value: str):
@@ -339,7 +405,18 @@ class Store:
         手填值同时写进独立的手填表（pqa_item_manual）：同步重写事项时永远以它为准，
         不会被自动计算值覆盖，也不会因为一次抓取失败而丢失。
         """
-        value = value or ""
+        raw = _text(value).strip()
+        if raw in ("", "—"):
+            value = ""
+        else:
+            parsed = parse_date(raw)
+            if parsed is None:
+                raise ValueError("计划完成时间格式不正确，请按 2026-12-01 填写；留空表示自动计算")
+            value = parsed.isoformat()
+        process_id = _text(process_id).strip()
+        stage = _text(stage).strip().upper()
+        item_id = _text(item_id).strip()
+        seq = _text(seq).strip()
         self.conn.execute(
             "UPDATE pqa_item SET plan_date=? WHERE process_id=? AND stage=? AND item_id=? AND seq=?",
             (value, process_id, stage, item_id, seq))
@@ -409,10 +486,16 @@ class Store:
         返回 {"removed": 移出的流程数, "recoverable": 进了回收站的流程数}。
         任何一步失败都整体回滚：库里保持原样，已经放进回收站的条目会被撤回。
         """
-        keep = {str(x) for x in (keep_ids or [])}
+        if keep_ids is None:
+            # None 是调用方没拿到总表，不是「门户里一个零件都没有」：拒绝误删
+            raise ValueError("未提供门户总表流程号，已取消清理")
+        if isinstance(keep_ids, (str, bytes)):
+            keep_ids = [keep_ids.decode("utf-8", "ignore")
+                        if isinstance(keep_ids, bytes) else keep_ids]
+        keep = {_text(x).strip() for x in keep_ids}
         rows = self.conn.execute(
             "SELECT process_id, part_no, project FROM pqa_process").fetchall()
-        gone = [r for r in rows if str(r["process_id"]) not in keep]
+        gone = [r for r in rows if _text(r["process_id"]).strip() not in keep]
         if not gone:
             return {"removed": 0, "recoverable": 0}
         metas: list[dict] = []
@@ -450,36 +533,48 @@ class Store:
         return {"removed": len(gone), "recoverable": len(metas)}
 
     def restore_process(self, data: dict) -> None:
-        """从回收站把一个流程放回本机库。"""
-        proc = dict((data or {}).get("process") or {})
-        pid = proc.get("process_id")
+        """从回收站把一个流程放回本机库。
+
+        快照里缺失的已知字段补空串（不留 NULL，后续比较 / 导出口径一致），
+        未知字段当前库结构存不下、只能忽略；值统一归一为文本。
+        """
+        if not isinstance(data, dict):
+            raise ValueError("回收站条目内容不完整，无法恢复")
+        proc = data.get("process") if isinstance(data.get("process"), dict) else {}
+        pid = _text(proc.get("process_id")).strip()
         if not pid:
             raise ValueError("回收站条目内容不完整，无法恢复")
         if self.conn.execute("SELECT 1 FROM pqa_process WHERE process_id=?",
                              (pid,)).fetchone():
             raise ValueError("该零件已重新同步回本机库，无需恢复")
         cols = [r["name"] for r in self.conn.execute("PRAGMA table_info(pqa_process)")]
-        use = [c for c in cols if c in proc]
         cur = self.conn.cursor()
         cur.execute("SAVEPOINT srm_restore")
         try:
             cur.execute(
-                f"INSERT INTO pqa_process ({','.join(use)}) "
-                f"VALUES ({','.join('?' * len(use))})", [proc[c] for c in use])
+                f"INSERT INTO pqa_process ({','.join(cols)}) "
+                f"VALUES ({','.join('?' * len(cols))})",
+                [pid if c == "process_id" else _text(proc.get(c)) for c in cols])
             icols = [r["name"] for r in self.conn.execute("PRAGMA table_info(pqa_item)")]
-            for it in (data or {}).get("items") or []:
-                row = dict(it)
-                use_i = [c for c in icols if c in row]
+            for it in data.get("items") or []:
+                if not isinstance(it, dict):
+                    continue
+                row = {**it, "process_id": pid,
+                       "stage": _text(it.get("stage")).strip().upper()}
                 cur.execute(
-                    f"INSERT OR REPLACE INTO pqa_item ({','.join(use_i)}) "
-                    f"VALUES ({','.join('?' * len(use_i))})", [row[c] for c in use_i])
+                    f"INSERT OR REPLACE INTO pqa_item ({','.join(icols)}) "
+                    f"VALUES ({','.join('?' * len(icols))})",
+                    [_text(row.get(c)) for c in icols])
             mcols = [r["name"] for r in self.conn.execute("PRAGMA table_info(pqa_item_manual)")]
-            for m in (data or {}).get("manual") or []:
-                row = dict(m)
-                use_m = [c for c in mcols if c in row]
+            for m in data.get("manual") or []:
+                if not isinstance(m, dict) or not _text(m.get("plan_date")).strip():
+                    continue
+                row = {**m, "process_id": pid,
+                       "stage": _text(m.get("stage")).strip().upper()}
                 cur.execute(
-                    f"INSERT OR REPLACE INTO pqa_item_manual ({','.join(use_m)}) "
-                    f"VALUES ({','.join('?' * len(use_m))})", [row[c] for c in use_m])
+                    f"INSERT OR REPLACE INTO pqa_item_manual ({','.join(mcols)}) "
+                    f"VALUES ({','.join('?' * len(mcols))})",
+                    [_text(row.get(c)) for c in mcols])
             cur.execute("RELEASE SAVEPOINT srm_restore")
             self.conn.commit()
         except Exception as exc:                   # noqa: BLE001
@@ -517,9 +612,13 @@ def parse_date(text: str) -> date | None:
     缺日（2026-12）与缺年（12/01）一律判为非法并返回 None —— 猜出来的日期会让
     计划完成时间、倒计时与逾期判定全部跟着错。
     """
+    if isinstance(text, datetime):
+        return text.date()
+    if isinstance(text, date):
+        return text
     if not text:
         return None
-    txt = str(text).strip().replace("-", "/").replace(".", "/")
+    txt = _text(text).strip().replace("-", "/").replace(".", "/")
     for fmt in ("%Y/%m/%d", "%Y%m%d"):
         try:
             return datetime.strptime(txt, fmt).date()
@@ -533,6 +632,8 @@ def auto_plan_date(deadline: str, today: date | None = None) -> str:
     d = parse_date(deadline)
     if d is None:
         return ""
+    if isinstance(today, datetime):
+        today = today.date()
     t = today or date.today()
     plan = d - timedelta(days=LEAD_DAYS)
     if plan < t:
@@ -540,9 +641,22 @@ def auto_plan_date(deadline: str, today: date | None = None) -> str:
     return plan.isoformat()
 
 
+def _item_get(item, key) -> str:
+    """读事项字段：dict 缺键 / 老库缺列时回空串。"""
+    try:
+        return _text(item[key])
+    except (KeyError, IndexError, TypeError):
+        return ""
+
+
 def plan_of(item, today: date | None = None) -> tuple[str, bool]:
-    """返回 (计划完成时间, 是否手动)。手动优先，没有则按截止日自动算。"""
-    manual = (item["plan_date"] or "").strip()
+    """返回 (计划完成时间, 是否手动)。手动优先，没有则按截止日自动算。
+
+    手填值若是合法日期统一成 ISO 写法；认不出的手填值原样返回，
+    不悄悄改成自动值（那会掩盖数据问题）。
+    """
+    manual = _item_get(item, "plan_date").strip()
     if manual:
-        return manual, True
-    return auto_plan_date(item["deadline"] or "", today), False
+        parsed = parse_date(manual)
+        return (parsed.isoformat() if parsed else manual), True
+    return auto_plan_date(_item_get(item, "deadline"), today), False
