@@ -699,6 +699,12 @@ class ShellWindow(FramelessWindow):
             event.ignore()
             return
         self._release_pages()
+        # 关窗也要关门户库连接（dispose 只覆盖重建窗口路径）：Windows 上
+        # 连接不关文件就被占用，备份/恢复/删除数据目录都会失败。
+        try:
+            self.srm_store.close()
+        except Exception:      # noqa: BLE001  清理失败不该影响关窗
+            pass
         super().closeEvent(event)
 
     def show_notice(self, text: str, level: str = "error"):
