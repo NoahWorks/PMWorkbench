@@ -14,10 +14,36 @@ import calendar
 from collections import Counter
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import excel_style as S
-from .dashboard import ProjectCard, build_dashboard, pdate
-from .models import Project
+
+if TYPE_CHECKING:   # 仅供类型标注；dashboard 会连带加载 shipping，延迟到真正出报表时
+    from .dashboard import ProjectCard
+    from .models import Project
+
+
+# 原顶层导入的名字保持可 `from .excel_report import X`（PEP 562 懒加载）
+_LAZY = {
+    "ProjectCard": (".dashboard", "ProjectCard"),
+    "build_dashboard": (".dashboard", "build_dashboard"),
+    "pdate": (".dashboard", "pdate"),
+    "Project": (".models", "Project"),
+}
+
+
+def __getattr__(name: str):
+    target = _LAZY.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from importlib import import_module
+    value = getattr(import_module(target[0], __package__), target[1])
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY))
 
 OUT_DIR = "_生成文件"
 
@@ -65,6 +91,7 @@ def _labels(val: bool = False, percent: bool = False):
     return dl
 
 def _ship_stats(ships: list[dict]) -> dict:
+    from .dashboard import pdate
     total = len(ships)
     shipped = [s for s in ships if s.get("actual_date")]
     pending = total - len(shipped)
@@ -84,6 +111,7 @@ def _ship_stats(ships: list[dict]) -> dict:
 
 def _monthly_ships(ships: list[dict], today: date, months: int = 6) -> list[tuple[str, int, int | None]]:
     """近 N 个月：[(月份, 发货单数, 准时率%)]。"""
+    from .dashboard import pdate
     out = []
     for k in range(months - 1, -1, -1):
         y, m = today.year, today.month - k
@@ -124,6 +152,8 @@ def build_report(projects: list[Project], ships: list[dict], root: Path,
     from openpyxl import Workbook
     from openpyxl.chart import BarChart, PieChart, Reference
     from openpyxl.chart.label import DataLabelList
+
+    from .dashboard import build_dashboard, pdate
 
     today = today or date.today()
     if period == "月报":

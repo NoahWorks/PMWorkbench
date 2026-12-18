@@ -25,6 +25,7 @@ from projects_core.search import FileHits
 from .theme import (
     C, H, SP, TABLE_HEADER_H, TABLE_ROW_H, status_colors,
 )
+from .worker import Worker
 
 
 #: 系统错误码 → 中文说明。errtext.explain 只覆盖了常见的几个，
@@ -835,6 +836,8 @@ class DetailPanel(QFrame):
         self._col_timer.setSingleShot(True)
         self._col_timer.setInterval(180)
         self._col_timer.timeout.connect(self._on_col_resize)
+        self._att_worker: Worker | None = None   # 附件拷贝的后台线程
+        self._att_project_id = None              # 拷贝是给哪个项目的（回来时比对）
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(24, 18, 24, 18)
@@ -1530,36 +1533,101 @@ class DetailPanel(QFrame):
         folder = self._att_dir()
         if folder is None:
             return
-        from . import msg as Msg
+        w = getattr(self, "_att_worker", None)
+        if w is not None and w.isRunning():
+            return
         paths, _ = QFileDialog.getOpenFileNames(
             self, "添加附件（可多选）", str(Path.home()))
         if not paths:
             return
+        # 大文件拷贝放后台线程，界面不卡；按钮禁用防重复，文字显示百分比
+        self._att_project_id = self.project.id if self.project is not None else None
+        self.btn_att_add.setEnabled(False)
+        self.btn_att_add.setText("添加中…")
+        w = Worker(self._copy_attachments, paths, folder)
+        w.bind_progress()
+        w.progress.connect(self._on_att_progress, Qt.ConnectionType.QueuedConnection)
+        w.done.connect(self._on_att_done, Qt.ConnectionType.QueuedConnection)
+        self._att_worker = w
+        w.start()
+
+    @staticmethod
+    def _copy_attachments(paths, folder: Path, progress=None):
+        """子线程拷贝附件。返回 (失败个数, 最后一个失败的中文原因)。
+
+        先写隐藏的 .part 临时文件，拷完才改名到唯一目标名：中途失败/断电不会在
+        附件区留一个看似完整实则半截的文件，失败时把半截临时文件清掉。
+        """
         folder.mkdir(parents=True, exist_ok=True)
-        failed = 0
+        total = 0
         for src in paths:
             try:
-                s = Path(src)
-                if not s.is_file():
-                    continue
-                dst = folder / s.name
-                n = 2
-                while dst.exists():
-                    dst = folder / f"{s.stem} ({n}){s.suffix}"
-                    n += 1
-                with open(s, "rb") as fsrc, open(dst, "wb") as fdst:
+                total += Path(src).stat().st_size
+            except OSError:
+                pass
+        done_bytes = 0
+        failed = 0
+        last = None
+        for src in paths:
+            s = Path(src)
+            if not s.is_file():
+                continue
+            part = folder / f".{s.name}.part"
+            n = 2
+            while part.exists():
+                part = folder / f".{s.stem} ({n}){s.suffix}.part"
+                n += 1
+            try:
+                with open(s, "rb") as fsrc, open(part, "wb") as fdst:
                     while True:
                         chunk = fsrc.read(1024 * 1024)
                         if not chunk:
                             break
                         fdst.write(chunk)
+                        done_bytes += len(chunk)
+                        if progress:
+                            progress(done_bytes, total, "")
+                dst = folder / s.name
+                n = 2
+                while dst.exists():
+                    dst = folder / f"{s.stem} ({n}){s.suffix}"
+                    n += 1
+                part.replace(dst)
             except OSError as exc:
                 failed += 1
                 last = exc
-        self._refresh_attachments()
+                try:
+                    part.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        if progress:
+            progress(total, total, "")
+        return failed, explain_cn(last) if last is not None else ""
+
+    def _on_att_progress(self, done: int, total: int, _current: str) -> None:
+        if not alive(self, self.btn_att_add):
+            return
+        text = f"添加中… {done * 100 // total}%" if total > 0 else "添加中…"
+        if self.btn_att_add.text() != text:
+            self.btn_att_add.setText(text)
+
+    def _on_att_done(self, result, err) -> None:
+        if not alive(self, self.btn_att_add):
+            return
+        from . import msg as Msg
+        self.btn_att_add.setEnabled(True)
+        self.btn_att_add.setText("＋ 添加文件")
+        # 拷贝期间用户可能已切到别的项目：只刷新还停留在原项目时的附件区，
+        # 切走的话新项目的附件区在 show_project 时已经刷过了
+        if self.project is not None and self.project.id == self._att_project_id:
+            self._refresh_attachments()
+        if err is not None:                     # 建目录失败等整体性错误
+            Msg.warn(self, "部分附件没放进去", f"附件复制失败：{explain_cn(err)}")
+            return
+        failed, reason = result if result else (0, "")
         if failed:
             Msg.warn(self, "部分附件没放进去",
-                     f"有 {failed} 个文件复制失败：{explain_cn(last)}")
+                     f"有 {failed} 个文件复制失败：{reason}")
 
     def _att_open(self, path: Path) -> None:
         from PySide6.QtCore import QUrl

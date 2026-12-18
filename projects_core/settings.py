@@ -19,7 +19,7 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
-from .jsonstore import dump_json, load_json
+from .jsonstore import dump_json, file_lock, load_json
 
 # 多个 AppSettings 实例（主窗口、设置页、CPK 页各自建）可能同时保存；
 # 进程内用同一把锁串行化「重读-合并-写入」，避免互相覆盖。
@@ -154,7 +154,7 @@ class AppSettings:
     def reload(self) -> None:
         """重新读文件。文件不存在/损坏/删了某个键时对应项回到默认值，
         不保留内存里的旧值（否则「删掉设置想恢复默认」永远不生效）。"""
-        with _LOCK:
+        with _LOCK, file_lock(self.path):  # 跨进程锁：两实例同开不互相覆盖
             raw, _err = load_json(self.path, None, label="软件设置（settings.json）",
                                   check=lambda v: isinstance(v, dict))
             self.data, self._extra = self._absorb(raw)
@@ -171,7 +171,7 @@ class AppSettings:
         self.save()
 
     def save(self) -> None:
-        with _LOCK:
+        with _LOCK, file_lock(self.path):  # 跨进程锁：两实例同开不互相覆盖
             # 保存前重读：以文件最新内容为底，只覆盖本实例真正改过的键，
             # 未知键和其他实例刚保存的修改都保留下来。
             raw, _err = load_json(self.path, None, label="软件设置（settings.json）",

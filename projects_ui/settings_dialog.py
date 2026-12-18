@@ -85,6 +85,9 @@ class SettingsDialog(QDialog):
         self._portal_pending = self._portal_original
         self.worker: Worker | None = None
         self._test_worker: Worker | None = None
+        self._detect_worker: Worker | None = None
+        # 检测代次：改路径 / 浏览 / 再次检测都让旧的后台结果作废，回来时对不上就丢弃
+        self._detect_gen = 0
         self._found: str | None = known
         #: 待生效的存储位置 (路径, 模式)。模式 switch = 直接更换，copy = 复制并更换。
         #: 写盘推迟到「保存」：点「取消」时完全不动。
@@ -185,6 +188,7 @@ class SettingsDialog(QDialog):
         self.path_edit = QLineEdit(self.settings.get("soffice_path", ""))
         self.path_edit.setObjectName("field")
         self.path_edit.setPlaceholderText("留空则自动检测")
+        self.path_edit.textChanged.connect(self._on_path_edited)
         row.addWidget(self.path_edit, 1)
         self.btn_browse = QPushButton("浏览…")
         self.btn_browse.clicked.connect(self._browse)
@@ -603,25 +607,63 @@ class SettingsDialog(QDialog):
 
     # ---------- 检测 ----------
     def _detect(self, known: str | None = None):
-        """known：外面已经找到的路径，避免一打开对话框就重复全盘扫描。"""
+        """known：外面已经找到的路径，避免一打开对话框就重复全盘扫描。
+
+        全盘扫描和读版本号（起子进程）都慢，放到后台线程，打开对话框不再卡住；
+        手填路径的存在性检查可同步快速出结果，但版本号同样后台查。
+        """
+        self._detect_gen += 1
+        gen = self._detect_gen
         typed = self.path_edit.text().strip().strip('"')
-        if typed:                                   # 手填：只做存在性检查，立即出结果
-            found = typed if Path(typed).exists() else None
-            if not found:
-                self._show(False, "路径不存在，请通过「浏览」重新选择 soffice.exe")
-                return
-        else:
-            found = known or office.find_soffice("")
-        self._found = found
+        if typed and not Path(typed).exists():      # 手填但不存在：同步就能定论
+            self._found = None
+            self.btn_detect.setEnabled(True)
+            self._show(False, "路径不存在，请通过「浏览」重新选择 soffice.exe")
+            return
+        # typed/known 非空时后台只查版本号；都为空才全盘扫描找路径
+        self.btn_detect.setEnabled(False)
+        self._show(None, "正在检测…")
+        w = Worker(self._detect_bg, typed or known or "")
+        w._detect_gen = gen      # 回调靠它认领：对不上当前代次就是过期结果
+        w.done.connect(self._on_detect_done, Qt.ConnectionType.QueuedConnection)
+        self._detect_worker = w
+        w.start()
+
+    @staticmethod
+    def _detect_bg(preset: str):
+        """子线程：找路径（preset 为空时全盘扫）+ 读版本号，一起做完再回主线程。"""
+        found = preset or office.find_soffice("")
+        return found, office.version(found) if found else ""
+
+    def _on_detect_done(self, result, err):
+        w = self.sender()
+        if getattr(w, "_detect_gen", None) != self._detect_gen:
+            return      # 用户已改路径/浏览/再次检测：旧结果丢弃，也不碰按钮状态
+        self.btn_detect.setEnabled(True)
+        found, ver = result if err is None and result else (None, "")
+        self._found = found or None
         if found:
-            self._show(True, f"已检测到 LibreOffice {office.version(found)}　{found}")
+            self._show(True, f"已检测到 LibreOffice {ver}　{found}")
         else:
             self._show(False, "未检测到 LibreOffice。CPK / PPK 报告不受影响（由内置算法按模板口径计算）；"
                               "收货单 PDF 无法生成，如需该功能请安装或手动指定路径。")
 
-    def _show(self, ok: bool, text: str):
+    def _on_path_edited(self, *_args):
+        """路径被改（手填或浏览回填）：正在跑的检测作废，旧状态不再冒充当前路径的结论。
+
+        浏览回填后会紧接着 _detect()，状态会被「正在检测…」覆盖，不受影响。
+        """
+        self._detect_gen += 1
+        btn = getattr(self, "btn_detect", None)
+        if btn is not None:
+            btn.setEnabled(True)
+        if getattr(self, "status", None) is not None:
+            self._show(None, "路径已修改，点击「重新检测」确认")
+
+    def _show(self, ok: bool | None, text: str):
         self.status.setText(text)
-        self.status.setStyleSheet(f"font-size: 12px; color: {C['success'] if ok else C['danger']};")
+        color = C['text_sub'] if ok is None else C['success'] if ok else C['danger']
+        self.status.setStyleSheet(f"font-size: 12px; color: {color};")
 
     def _browse(self):
         start = ""

@@ -10,7 +10,7 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
-from .jsonstore import dump_json, load_json
+from .jsonstore import dump_json, file_lock, load_json
 
 # 发货保存、项目保存等可能在不同线程同时记历史；进程内串行化读-改-写，
 # 避免两条记录互相覆盖（后写的那份把先写的冲掉）。
@@ -92,7 +92,7 @@ class History:
         return (st.st_mtime_ns, st.st_size)
 
     def load(self) -> dict:
-        with _LOCK:
+        with _LOCK, file_lock(self.path):  # 跨进程锁：两实例同开不互相覆盖
             sig = self._signature()
             if self._cache is not None and sig is not None and sig == self._sig:
                 return self._cache
@@ -110,7 +110,7 @@ class History:
             return data
 
     def save(self, d: dict) -> None:
-        with _LOCK:
+        with _LOCK, file_lock(self.path):  # 跨进程锁：两实例同开不互相覆盖
             if not isinstance(d, dict):
                 d = {'entries': []}
             entries = d.get('entries')
@@ -126,7 +126,7 @@ class History:
 
     def log(self, kind: str, rid: str, action: str,
             changes: list[dict] | None = None, title: str = '') -> None:
-        with _LOCK:
+        with _LOCK, file_lock(self.path):  # 跨进程锁：两实例同开不互相覆盖
             # load() 按签名判断文件是否被别的实例改过；锁保证本进程内
             # 「读-追加-写」不被另一条 log 插队覆盖。
             d = self.load()
@@ -138,7 +138,7 @@ class History:
             self.save(d)
 
     def recent(self, kind: str, rid: str, limit: int = 20) -> list[dict]:
-        with _LOCK:
+        with _LOCK, file_lock(self.path):  # 跨进程锁：两实例同开不互相覆盖
             entries = list(self.load()['entries'])
         out = [e for e in entries if e.get('kind') == kind and e.get('rid') == rid]
         return out[-limit:][::-1] if limit and limit > 0 else []

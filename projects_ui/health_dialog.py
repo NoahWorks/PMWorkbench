@@ -1,7 +1,7 @@
 """数据健康中心：只读检查、备份验证、恢复演练与文本报告。
 
-本对话框由调用方自行打开，不在 shell / 设置页注册入口。检查和演练均同步执行，
-避免后台线程与窗口生命周期问题；大型数据目录检查期间会显示等待光标。
+本对话框由调用方自行打开，不在 shell / 设置页注册入口。检查和演练在后台
+Worker 线程执行，忙碌时禁用按钮并显示状态文字；对话框先关闭时回调直接丢弃。
 """
 
 from __future__ import annotations
@@ -10,9 +10,9 @@ import tempfile
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QBrush, QColor, QGuiApplication
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QDialog, QFileDialog, QHBoxLayout, QHeaderView,
+    QAbstractItemView, QDialog, QFileDialog, QHBoxLayout, QHeaderView,
     QLabel, QPushButton, QTabWidget, QTableWidget, QTableWidgetItem, QTreeWidget,
     QTreeWidgetItem, QVBoxLayout,
 )
@@ -21,7 +21,8 @@ from projects_core import health
 
 from . import msg as Msg
 from .theme import C
-from .widgets import export_dir, human_size, style_table, table_empty_hint
+from .widgets import alive, export_dir, human_size, style_table, table_empty_hint
+from .worker import Worker
 
 
 class HealthDialog(QDialog):
@@ -31,6 +32,8 @@ class HealthDialog(QDialog):
         super().__init__(parent)
         self.root = Path(root)
         self.report: health.HealthReport | None = None
+        self._busy = False          # 后台检查/演练进行中，防重复触发
+        self._worker: Worker | None = None
         self.setWindowTitle("数据健康中心")
         self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
         self.resize(980, 680)
@@ -108,14 +111,25 @@ class HealthDialog(QDialog):
         outer.addLayout(bottom)
 
     def run_check(self) -> None:
-        self._set_busy(True)
-        try:
-            self.report = health.check_health(self.root)
-        except Exception as exc:  # noqa: BLE001  界面不能把检查异常带崩
-            Msg.error(self, "检查未完成", f"无法完成健康检查：{exc}\n正式数据未被修改。")
+        if self._busy:
             return
-        finally:
+        self._set_busy(True, "检查中…")
+        worker = Worker(health.check_health, self.root)
+        self._worker = worker
+        worker.done.connect(self._on_check_done, Qt.ConnectionType.QueuedConnection)
+        worker.start()
+
+    def _on_check_done(self, report, error) -> None:
+        if not alive(self):
+            return  # 对话框已关闭销毁，回调不碰控件
+        if error is not None:
             self._set_busy(False)
+            if self.report is None:
+                self.summary.setText("检查未完成")
+            Msg.error(self, "检查未完成", f"无法完成健康检查：{error}\n正式数据未被修改。")
+            return
+        self.report = report
+        self._set_busy(False)
         self._fill_report()
         self.btn_export.setEnabled(True)
 
@@ -188,21 +202,30 @@ class HealthDialog(QDialog):
 
     def _selection_changed(self) -> None:
         info = self._selected_backup()
-        self.btn_drill.setEnabled(info is not None and (self.report is not None))
+        self.btn_drill.setEnabled(
+            not self._busy and info is not None and (self.report is not None))
 
     def _drill(self) -> None:
+        if self._busy:
+            return
         info = self._selected_backup()
         if info is None:
             return
-        self._set_busy(True)
-        try:
-            result = health.rehearse_restore(self.root, info, Path(tempfile.gettempdir()))
-        except Exception as exc:  # noqa: BLE001  参数、复制或清理失败要明确反馈
+        self._set_busy(True, "恢复演练中…")
+        worker = Worker(health.rehearse_restore, self.root, info,
+                        Path(tempfile.gettempdir()))
+        self._worker = worker
+        worker.done.connect(self._on_drill_done, Qt.ConnectionType.QueuedConnection)
+        worker.start()
+
+    def _on_drill_done(self, result, error) -> None:
+        if not alive(self):
+            return  # 对话框已关闭销毁，回调不碰控件
+        self._set_busy(False)
+        if error is not None:  # 参数、复制或清理失败要明确反馈
             Msg.error(self, "恢复演练未完成",
-                      f"{exc}\n\n正式数据未被修改。若提示清理失败，请检查系统临时目录。")
+                      f"{error}\n\n正式数据未被修改。若提示清理失败，请检查系统临时目录。")
             return
-        finally:
-            self._set_busy(False)
         problems = result.problems
         details = "\n".join(f"• {x.target}：{x.message}" for x in problems[:12])
         if len(problems) > 12:
@@ -215,7 +238,8 @@ class HealthDialog(QDialog):
             Msg.warn(self, "恢复演练发现问题", text + "\n\n不要直接覆盖正式数据；请先选择其他备份验证。")
 
     def _export(self) -> None:
-        if self.report is None:
+        # 导出是小文件写，保持同步；忙碌时按钮已禁用，这里再挡一层
+        if self._busy or self.report is None:
             return
         default = str(export_dir() / f"PMWorkbench-健康报告-{self.report.checked_at:%Y%m%d-%H%M%S}.txt")
         name, _ = QFileDialog.getSaveFileName(self, "导出文本报告", default, "文本文件 (*.txt)")
@@ -239,12 +263,19 @@ class HealthDialog(QDialog):
             return
         Msg.success(self, "报告已导出", f"文本报告已保存到：\n{path}")
 
-    def _set_busy(self, busy: bool) -> None:
+    def _set_busy(self, busy: bool, status: str = "") -> None:
+        # 后台执行后不再需要等待光标/processEvents：禁用按钮 + 状态文字即可，
+        # 界面保持响应，对话框可先关闭（回调靠 alive 检查丢弃）
+        self._busy = busy
         self.btn_check.setEnabled(not busy)
         self.btn_drill.setEnabled(not busy and self._selected_backup() is not None)
         self.btn_export.setEnabled(not busy and self.report is not None)
         if busy:
-            QGuiApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            self.summary.setText(status or "处理中…")
+        elif self.report is not None:
+            counts = self.report.counts
+            self.summary.setText(
+                f"正常 {counts[health.NORMAL]}　提示 {counts[health.WARNING]}　"
+                f"需处理 {counts[health.ERROR]}")
         else:
-            QGuiApplication.restoreOverrideCursor()
-        QApplication.processEvents()
+            self.summary.setText("尚未检查")

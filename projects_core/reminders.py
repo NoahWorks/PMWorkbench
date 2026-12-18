@@ -33,7 +33,7 @@ import urllib.request
 from datetime import date, datetime
 
 from .dashboard import build_dashboard
-from .jsonstore import dump_json, load_json
+from .jsonstore import dump_json, file_lock, load_json
 
 RECORD_FILE = "_推送记录.json"
 _MAX_ITEMS = 20
@@ -323,9 +323,18 @@ def push_due(root, settings, today: date | None = None, now: datetime | None = N
         sent_today.update(ids)
         slots[key] = {"ids": ids, "at": now.strftime("%H:%M")}
         sent += 1
-        # 每时段成功即落盘：后续时段失败提前返回时，已发的不会重复发送
+        # 每时段成功即落盘：后续时段失败提前返回时，已发的不会重复发送。
+        # 落盘前在跨进程锁内重读合并：另一个实例刚写入的时段不能被本实例的
+        # 旧记录覆盖掉（否则对方已发的时段会被重复推送）。
         try:
-            dump_json(_record_path(root), record)
+            with file_lock(_record_path(root)):
+                fresh = _load_record(root, today)
+                fresh_slots = fresh.setdefault("slots", {})
+                for slot_key, slot_val in slots.items():
+                    fresh_slots.setdefault(slot_key, slot_val)
+                record = fresh
+                slots = fresh_slots
+                dump_json(_record_path(root), record)
         except OSError:
             pass                              # 记录写不进去最多下次再补推
 

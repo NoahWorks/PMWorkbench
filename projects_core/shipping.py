@@ -9,12 +9,14 @@ from __future__ import annotations
 import os
 import re
 import threading
+from contextlib import contextmanager
 from datetime import date, datetime
+from functools import lru_cache
 from pathlib import Path
 
 from .errtext import explain
 from .history import SHIP_FIELDS, History, diff
-from .jsonstore import dump_json, load_json
+from .jsonstore import dump_json, file_lock, load_json
 from .notice import notify
 from .trash import TRASH_DIR, entries as trash_entries, put, rollback
 
@@ -146,10 +148,39 @@ def parse_date(s):
 
     缺年（12/01）、缺日（2026-12）一律判为非法，不猜——猜出来的日期会让
     计划发货日、倒计时、逾期判定全部跟着错。
+    入参可以是字符串 / date / datetime / 数字 / None，先统一转文本再解析
+    （与旧行为一致：datetime 带秒的字符串仍判非法，数字 20261201 可解析）。
     """
     if not s:
         return None
-    s = str(s).strip().replace('/', '-').replace('.', '-')
+    return _parse_date_text(str(s).strip().replace('/', '-').replace('.', '-'))
+
+
+@lru_cache(maxsize=8192)
+def _parse_date_text(s: str):
+    """parse_date 的文本核心：规范格式手工解析，其余回退 strptime。
+
+    台账里日期高度重复（计划日就那么几十个），缓存后列表刷新不再反复
+    strptime；快速路径只认与 strptime 等价的规范形状（YYYY-MM-DD、
+    YYYY-MM-DD HH:MM、YYYYMMDD，均为 ASCII 数字），校验不过或形状
+    不规范（个位月/日、双空格、7 位紧凑式等）一律走原来的 strptime
+    循环，保证接受/拒绝的语义与旧版逐字一致。
+    """
+    n = len(s)
+    if s.isascii():
+        try:
+            if n == 10 and s[4] == '-' and s[7] == '-' \
+                    and (s[:4] + s[5:7] + s[8:]).isdigit():
+                return date(int(s[:4]), int(s[5:7]), int(s[8:]))
+            if n == 16 and s[4] == '-' and s[7] == '-' and s[10] == ' ' \
+                    and s[13] == ':' and (s[:4] + s[5:7] + s[8:10]).isdigit() \
+                    and (s[11:13] + s[14:]).isdigit() \
+                    and int(s[11:13]) < 24 and int(s[14:]) < 60:
+                return date(int(s[:4]), int(s[5:7]), int(s[8:10]))
+            if n == 8 and s.isdigit():
+                return date(int(s[:4]), int(s[4:6]), int(s[6:]))
+        except ValueError:
+            pass                        # 如 2026-02-30：交给下面 strptime 判非法
     for fmt in ('%Y-%m-%d', '%Y-%m-%d %H:%M', '%Y%m%d'):
         try:
             return datetime.strptime(s, fmt).date()
@@ -168,12 +199,8 @@ def date_problem(text) -> str:
     return ""
 
 
-def auto_status(item: dict, _today: date | None = None) -> str:
-    """按日期自动纠正状态，避免台账长期不动就失真。"""
-    _today = _today or today()
-    st = (item.get('status') or '').strip()
-    plan = parse_date(item.get('plan_date'))
-    actual = parse_date(item.get('actual_date'))
+def _auto_status(st: str, plan, actual, _today: date) -> str:
+    """auto_status 的已解析版：list() 里日期只解析一次，状态/倒计时/排序共用。"""
     if actual:
         return 'shipped'
     if plan and plan < _today and st in ('', 'planned', 'ready'):
@@ -181,13 +208,25 @@ def auto_status(item: dict, _today: date | None = None) -> str:
     return st or 'planned'
 
 
-def days_left(item: dict, _today: date | None = None):
-    """距离计划发货日的天数；已发出的返回 None。"""
-    _today = _today or today()
-    plan = parse_date(item.get('plan_date'))
-    if not plan or parse_date(item.get('actual_date')):
+def auto_status(item: dict, _today: date | None = None) -> str:
+    """按日期自动纠正状态，避免台账长期不动就失真。"""
+    return _auto_status((item.get('status') or '').strip(),
+                        parse_date(item.get('plan_date')),
+                        parse_date(item.get('actual_date')),
+                        _today or today())
+
+
+def _days_left(plan, actual, _today: date):
+    if not plan or actual:
         return None
     return (plan - _today).days
+
+
+def days_left(item: dict, _today: date | None = None):
+    """距离计划发货日的天数；已发出的返回 None。"""
+    return _days_left(parse_date(item.get('plan_date')),
+                      parse_date(item.get('actual_date')),
+                      _today or today())
 
 
 def _num_or_blank(v):
@@ -246,10 +285,13 @@ def total_qty(items: list[dict]):
     return sum(i['qty'] for i in items if isinstance(i.get('qty'), (int, float)))
 
 
+def _format_total(total) -> str:
+    return '多单位' if total is None else f'{total:g}'
+
+
 def format_total_qty(items: list[dict]) -> str:
     """列表与详情共用的数量文本；多单位不做无意义的跨单位相加。"""
-    total = total_qty(items)
-    return '多单位' if total is None else f'{total:g}'
+    return _format_total(total_qty(items))
 
 
 # ---------------------------------------------------------------- 存储
@@ -266,13 +308,25 @@ class ShipStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.history = history
 
-    def _guard(self) -> threading.RLock:
+    def _process_lock(self) -> threading.RLock:
         key = str(self.path.resolve())
         with ShipStore._LOCKS_GUARD:
             lock = ShipStore._LOCKS.get(key)
             if lock is None:
                 lock = ShipStore._LOCKS[key] = threading.RLock()
             return lock
+
+    @contextmanager
+    def _guard(self):
+        """台账读-改-写临界区：进程内 RLock + 跨进程 file_lock 同时持有。
+
+        两个软件实例打开同一数据目录时，只靠进程内锁防不住另一进程的
+        读-改-写互相覆盖；file_lock 可重入、超时降级（见 jsonstore），
+        嵌套的 save()/dump_json 再取同一把锁不会自锁。调用方均为
+        ``with self._guard():``，接口不变。
+        """
+        with self._process_lock(), file_lock(self.path):
+            yield
 
     def _log(self, *a, **kw):
         if self.history:
@@ -300,9 +354,12 @@ class ShipStore:
         return raw
 
     def save(self, data: dict) -> dict:
-        data['schema_version'] = SCHEMA_VERSION
-        data['updated'] = datetime.now().strftime('%Y-%m-%d %H:%M')
-        dump_json(self.path, data)
+        # 单独调用 save 时组装+落盘也在跨进程锁内（dump_json 内部还会再取，
+        # 可重入没问题）；已在 _guard 里时同样只是深度 +1。
+        with file_lock(self.path):
+            data['schema_version'] = SCHEMA_VERSION
+            data['updated'] = datetime.now().strftime('%Y-%m-%d %H:%M')
+            dump_json(self.path, data)
         return data
 
     # ---------------- 业务 ----------------
@@ -310,32 +367,38 @@ class ShipStore:
     def list(self) -> dict:
         """台账列表 + 汇总（待发 / 延误 / 已发出 / 总数），按计划发货日排序。"""
         data = self.load()
-        out = []
+        _today = today()                # 整表共用同一个「今天」，也免得逐条取
+        decorated = []
         for it in data.get('items', []):
             row = dict(it)
-            row['items'] = normalize_items(row)
-            row['part_count'] = len(row['items'])
-            row['qty_total'] = total_qty(row['items'])
-            row['qty_total_text'] = format_total_qty(row['items'])
-            if row['items']:
-                row['part_no'] = row['items'][0]['part_no']
-                row['part_name'] = row['items'][0]['part_name']
-                row['qty'] = row['items'][0]['qty']
-                row['unit'] = row['items'][0]['unit']
-            row['status'] = auto_status(row)
-            row['status_stored'] = (it.get('status') or '').strip()   # 库里原样的状态（未经自动纠正）
-            row['days_left'] = days_left(row)
-            row['status_label'] = STATUS.get(row['status'], ('未知', 'grey'))[0]
-            row['status_color'] = STATUS.get(row['status'], ('未知', 'grey'))[1]
-            out.append(row)
-
-        def key(r):
-            if r['status'] == 'shipped':
-                d = parse_date(r.get('actual_date')) or parse_date(r.get('plan_date'))
-                return (1, -(d.toordinal() if d else 0))
-            d = parse_date(r.get('plan_date'))
-            return (0, d.toordinal() if d else 99999999)
-        out.sort(key=key)
+            items = normalize_items(row)
+            row['items'] = items
+            row['part_count'] = len(items)
+            total = total_qty(items)    # 合计只算一次，文本直接由它格式化
+            row['qty_total'] = total
+            row['qty_total_text'] = _format_total(total)
+            if items:
+                row['part_no'] = items[0]['part_no']
+                row['part_name'] = items[0]['part_name']
+                row['qty'] = items[0]['qty']
+                row['unit'] = items[0]['unit']
+            # 计划/实际日各解析一次，状态纠正、倒计时、排序键共用同一结果
+            plan = parse_date(row.get('plan_date'))
+            actual = parse_date(row.get('actual_date'))
+            stored = (it.get('status') or '').strip()   # 库里原样的状态（未经自动纠正）
+            row['status'] = _auto_status(stored, plan, actual, _today)
+            row['status_stored'] = stored
+            row['days_left'] = _days_left(plan, actual, _today)
+            row['status_label'], row['status_color'] = STATUS.get(
+                row['status'], ('未知', 'grey'))
+            if row['status'] == 'shipped':
+                d = actual or plan
+                sort_key = (1, -(d.toordinal() if d else 0))
+            else:
+                sort_key = (0, plan.toordinal() if plan else 99999999)
+            decorated.append((sort_key, row))
+        decorated.sort(key=lambda x: x[0])      # 稳定排序，同键保持台账原序
+        out = [row for _key, row in decorated]
         return {'items': out, 'updated': data.get('updated', ''), 'summary': self.summary(out)}
 
     def summary(self, items: list[dict] | None = None) -> dict:
@@ -344,7 +407,15 @@ class ShipStore:
         s = {'total': len(items), 'planned': 0, 'ready': 0, 'shipped': 0,
              'delayed': 0, 'pending': 0, 'done': 0, 'parts': 0}
         for it in items:
-            s['parts'] += len(normalize_items(it))
+            # list() 已算好的 part_count 直接用，不再把明细重新归一化一遍；
+            # 外部传入的原始记录没有（或与 items 长度对不上）才现算。
+            part_count = it.get('part_count')
+            raw_items = it.get('items')
+            if isinstance(part_count, int) and not isinstance(part_count, bool) \
+                    and isinstance(raw_items, list) and part_count == len(raw_items):
+                s['parts'] += part_count
+            else:
+                s['parts'] += len(normalize_items(it))
             st = it.get('status', 'planned')
             if st in s:
                 s[st] += 1

@@ -33,16 +33,16 @@ def _iso_day(value) -> tuple[str, date | None]:
 def _todo_row(todo, today: date, *, manual: bool) -> dict | None:
     if manual:
         due, parsed = _iso_day(todo.due)
-        if parsed is None:
-            return None
+        # 无到期日（为空或解析不出）也保留：due 置空、days_left 为 None，
+        # 由 add_todo 放进 no_due 桶，不再整条丢弃。
         return {
             "source": "manual",
             "kind": "手动待办",
             "text": _text(todo.text),
             "project": _text(todo.project_name),
             "part_no": _text(todo.part_no),
-            "due": due,
-            "days_left": (parsed - today).days,
+            "due": due if parsed is not None else "",
+            "days_left": (parsed - today).days if parsed is not None else None,
         }
     if todo.days_left is None:
         return None
@@ -96,12 +96,16 @@ def build_snapshot(db, srm_store, ship_store, todo_store,
     except Exception:                           # noqa: BLE001
         warnings.append("项目节点与自动待办暂不可用")
 
-    buckets = {"overdue": [], "today": [], "next7": []}
+    # no_due：无到期日的手动待办（days_left 为 None）；>7 天的仍不进快照
+    buckets = {"overdue": [], "today": [], "next7": [], "no_due": []}
 
     def add_todo(row: dict | None) -> None:
         if row is None:
             return
         days = row["days_left"]
+        if days is None:
+            buckets["no_due"].append(row)
+            return
         key = "overdue" if days < 0 else "today" if days == 0 else "next7" if days <= 7 else ""
         if key:
             buckets[key].append(row)
@@ -123,8 +127,12 @@ def build_snapshot(db, srm_store, ship_store, todo_store,
         except Exception:                       # noqa: BLE001
             warnings.append("手动待办暂不可用")
 
-    for rows in buckets.values():
-        rows.sort(key=lambda r: (r["days_left"], r["project"], r["part_no"], r["text"]))
+    for key, rows in buckets.items():
+        if key == "no_due":
+            # 无到期日按项目/零件号/事项排序（days_left 为 None，不能参与比较）
+            rows.sort(key=lambda r: (r["project"], r["part_no"], r["text"]))
+        else:
+            rows.sort(key=lambda r: (r["days_left"], r["project"], r["part_no"], r["text"]))
 
     milestones = []
     if dashboard is not None:
@@ -457,6 +465,7 @@ _PAGE = """<!doctype html>
 <section class="card" data-section="overdue"><h2>逾期待办</h2><div id="overdue"></div></section>
 <section class="card" data-section="today"><h2>今日待办</h2><div id="today"></div></section>
 <section class="card" data-section="next7"><h2>未来 7 天</h2><div id="next7"></div></section>
+<section class="card" data-section="no_due"><h2>无到期日待办</h2><div id="no_due"></div></section>
 <section class="card" data-section="fdpr"><h2>近期 FDPR</h2><div id="fdpr"></div></section>
 <section class="card" data-section="milestones"><h2>项目开发节点</h2><div id="milestones"></div></section>
 <section class="card" data-section="shipments"><h2>发货状态</h2><div id="shipments"></div></section>
@@ -482,7 +491,7 @@ footer{text-align:center;color:#777780;font-size:12px;padding:4px 16px calc(24px
 @media(min-width:700px){main{padding:20px}.card{padding:17px 20px}.summary{gap:14px}}"""
 
 _APP_JS = r"""'use strict';
-let snapshot={todos:{overdue:[],today:[],next7:[]},fdpr:[],milestones:[],shipments:[],warnings:[]};
+let snapshot={todos:{overdue:[],today:[],next7:[],no_due:[]},fdpr:[],milestones:[],shipments:[],warnings:[]};
 const $=id=>document.getElementById(id);
 function node(tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=String(text);return n}
 function days(n){if(n===null||n===undefined)return '';if(n<0)return '逾期 '+Math.abs(n)+' 天';if(n===0)return '今天';return '还有 '+n+' 天'}
@@ -490,9 +499,10 @@ function item(title,lines,badges=[]){const box=node('article','item');box.append
 function terms(){return $('search').value.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean)}
 function match(row){const hay=JSON.stringify(row).toLocaleLowerCase();return terms().every(t=>hay.includes(t))}
 function section(id,rows,format){const host=$(id);host.replaceChildren();const visible=rows.filter(match);if(!visible.length){host.append(node('p','empty',terms().length?'无匹配内容':'暂无内容'));return}for(const row of visible)host.append(format(row))}
-function todo(r){return item(r.text,[r.project,r.part_no,r.due+' · '+days(r.days_left)],[{text:r.kind,danger:r.days_left<0}])}
+function todo(r){const when=r.due?r.due+' · '+days(r.days_left):'无到期日';return item(r.text,[r.project,r.part_no,when],[{text:r.kind,danger:r.days_left!==null&&r.days_left<0}])}
 function render(){
  for(const key of ['overdue','today','next7']){const rows=(snapshot.todos&&snapshot.todos[key])||[];$('count-'+key).textContent=rows.length;section(key,rows,todo)}
+ section('no_due',(snapshot.todos&&snapshot.todos.no_due)||[],todo);
  section('fdpr',snapshot.fdpr||[],r=>item((r.part_no||'未填写零件号')+' '+r.part_name,[r.project,'FDPR '+r.fdpr,r.rev_level?'图纸版本 '+r.rev_level:''],[{text:days(r.days_left),danger:r.days_left<0}]));
  section('milestones',snapshot.milestones||[],r=>item(r.project+' · '+r.name,[(r.part_nos||[]).join(' / '),r.plan_date,r.note,r.code],[{text:r.done?'已完成':days(r.days_left),danger:!r.done&&r.days_left<0,ok:r.done}]));
  section('shipments',snapshot.shipments||[],r=>{const parts=(r.parts||[]).map(p=>[p.part_no,p.part_name,p.qty!==''?p.qty+' '+(p.unit||''):''].filter(Boolean).join(' · ')).join('；');return item((r.id||'发货')+' · '+r.project,[r.customer,parts,'计划 '+r.plan_date,r.actual_date?'实际 '+r.actual_date:''],[{text:r.status_label||r.status,danger:r.status==='delayed',ok:r.status==='shipped'}])});

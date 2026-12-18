@@ -5,7 +5,9 @@
    https://api.github.com/repos/{repo}/releases/latest 读取 tag、说明和 zip 附件；
 2. 自定义清单——数据目录「更新源.txt」第一行写一个返回 JSON 的 https 地址：
    {"version": "1.1.6", "url": "https://.../PMWorkbench_v1.1.6.zip",
-    "notes": "本次更新内容"}
+    "notes": "本次更新内容", "sha256": "<安装包的 SHA256，可选>"}
+   清单 assets 里也可各自带 sha256 / digest（"sha256:<hex>"）；有合法哈希时
+   下载会边下边算并比对，不一致直接拒绝。GitHub 附件的 digest 同理自动带上。
    「更新源.txt」第一行如果直接写 `owner/repo` 或 github 仓库地址，也按 GitHub 处理。
 
 软件不主动联网：只有用户点「检查更新」才会请求；下载只在用户点「下载并升级」后发生。
@@ -14,6 +16,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -70,6 +73,43 @@ def _require_https(url: str, what: str = "更新地址") -> str:
 def _is_https(url: str) -> bool:
     parts = urllib.parse.urlparse(str(url or "").strip())
     return parts.scheme.lower() == "https" and bool(parts.netloc)
+
+
+def _normalize_sha256(value) -> str:
+    """把 "sha256:<hex>" / 裸 hex 规范成小写 64 位 hex；格式非法返回空串（当无哈希）。
+
+    GitHub API 的 asset digest、清单的 sha256/digest 都走这里：大小写、前缀
+    不统一，长度不对或含非 hex 字符的一律丢弃，避免拿坏哈希去误杀正常包。
+    """
+    text = str(value or "").strip().lower()
+    if text.startswith("sha256:"):
+        text = text[len("sha256:"):].strip()
+    return text if re.fullmatch(r"[0-9a-f]{64}", text) else ""
+
+
+def _expected_sha256(value) -> str:
+    """download/verify_package 的可选哈希参数：没传返回空串，传了但格式非法直接报错。
+
+    与 asset 里的哈希不同——调用方显式要求校验却给了坏哈希时静默跳过校验
+    更危险，宁可让界面把错误报出来。
+    """
+    if value is None or not str(value).strip():
+        return ""
+    digest = _normalize_sha256(value)
+    if not digest:
+        raise ValueError("SHA256 校验值格式无效（应为 64 位十六进制，可带 sha256: 前缀）")
+    return digest
+
+
+def _with_digest(asset: dict, digest: str) -> dict:
+    """给 asset 统一带上 sha256（裸 hex）与 digest（sha256:<hex>）；无哈希则两键都不留。"""
+    if digest:
+        asset["sha256"] = digest
+        asset["digest"] = f"sha256:{digest}"
+    else:
+        asset.pop("sha256", None)
+        asset.pop("digest", None)
+    return asset
 
 
 # ---------------------------------------------------------------- 更新源
@@ -137,8 +177,11 @@ def github_latest(repo: str, timeout: float = 10.0) -> dict:
         url = str(a.get("browser_download_url") or "")
         name = str(a.get("name") or "")
         if _is_https(url) and name.lower().endswith(".zip"):
-            assets.append({"name": name, "url": url,
-                           "size": int(a.get("size") or 0)})
+            # API 的 digest 形如 "sha256:<hex>"，规范化后带上供下载校验；
+            # 老 Release 没有或格式异常时不带，下载保持无校验的旧行为。
+            digest = _normalize_sha256(a.get("digest")) or _normalize_sha256(a.get("sha256"))
+            assets.append(_with_digest(
+                {"name": name, "url": url, "size": int(a.get("size") or 0)}, digest))
     return {"version": version, "notes": str(data.get("body") or "").strip(),
             "page": str(data.get("html_url") or ""), "assets": assets,
             "source": "github", "repo": repo}
@@ -224,10 +267,22 @@ def fetch_manifest(url: str, timeout: float = 8.0) -> dict:
     # 清单里声明的下载地址同样只允许 https
     if data.get("url"):
         _require_https(str(data["url"]), "清单下载地址")
-    assets = []
-    for a in data.get("assets") or []:
-        if isinstance(a, dict) and _is_https(str(a.get("url") or "")):
-            assets.append(a)
+    # 顶层 sha256/digest 规范化后保留（非法格式丢弃当无），界面可直接取用
+    top_digest = _normalize_sha256(data.get("sha256")) or _normalize_sha256(data.get("digest"))
+    _with_digest(data, top_digest)
+    assets = [dict(a) for a in data.get("assets") or []
+              if isinstance(a, dict) and _is_https(str(a.get("url") or ""))]
+    top_url = str(data.get("url") or "")
+    for a in assets:
+        digest = _normalize_sha256(a.get("sha256")) or _normalize_sha256(a.get("digest"))
+        if not digest and top_digest and (
+                (top_url and str(a.get("url") or "") == top_url)
+                or (not top_url and len(assets) == 1)):
+            # 顶层哈希无歧义地对应这个 asset（同址，或清单里只有一个 asset）
+            # 时下沉到 asset，界面只看 pick_asset 的结果也能拿到校验值；
+            # 多个 asset 又对不上地址时不乱套，避免拿错哈希误杀。
+            digest = top_digest
+        _with_digest(a, digest)
     data["assets"] = assets
     data.setdefault("source", "manifest")
     return data
@@ -259,14 +314,19 @@ def check(root: Path, repo_or_url: str = "", current: str = "") -> dict:
 
 
 def download(url: str, dest: Path, timeout: float = 30.0,
-             progress=None, cancelled=None, version: str = "") -> Path:
+             progress=None, cancelled=None, version: str = "",
+             sha256: str | None = None) -> Path:
     """流式下载到 dest（随机名临时文件，完成后再改名）；返回最终路径。
 
     progress(done, total, text) 用于界面进度；cancelled() 为 True 时尽快退出。
     version 为待下载版本（不传则尝试从 dest 文件名解析）；能确定版本且
     不新于当前版本时拒绝下载，防降级。无法确定版本时不拦截（保持旧语义）。
+    sha256 为可选的期望哈希（裸 hex 或 "sha256:<hex>"，一般取
+    pick_asset(info).get("sha256")）：边下边算，下完比对，不一致删临时文件
+    并抛 ValueError、不覆盖 dest。不传则不校验（保持旧行为）。
     """
     url = _require_https(url, "下载地址")
+    expected = _expected_sha256(sha256)   # 格式非法在联网/落盘前就报错
     dest = Path(dest)
     if not version:
         m = re.search(r"[vV]?(\d+\.\d+(?:\.\d+)?)", dest.name)
@@ -287,6 +347,7 @@ def download(url: str, dest: Path, timeout: float = 30.0,
             if total > MAX_DOWNLOAD:
                 raise ValueError(f"安装包过大（{total // 1024 // 1024}MB），已拒绝下载")
             done = 0
+            hasher = hashlib.sha256() if expected else None
             with os.fdopen(fd, "wb") as f:
                 fd = -1
                 while True:
@@ -298,9 +359,15 @@ def download(url: str, dest: Path, timeout: float = 30.0,
                     done += len(chunk)
                     if done > MAX_DOWNLOAD:
                         raise ValueError("下载超过 200MB 上限，已中止")
+                    if hasher is not None:
+                        hasher.update(chunk)
                     f.write(chunk)
                     if progress is not None:
                         progress(done, total, dest.name)
+            if hasher is not None and hasher.hexdigest() != expected:
+                # 走下面的 except 清理：删临时文件，dest 原文件不受影响
+                raise ValueError("安装包校验失败：SHA256 不一致，"
+                                 "文件可能已损坏或被篡改，已拒绝下载")
     except BaseException:
         if fd >= 0:
             try:
@@ -316,8 +383,22 @@ def download(url: str, dest: Path, timeout: float = 30.0,
     return dest
 
 
-def verify_package(path: Path) -> None:
-    """下载完后检查：是合法 zip，且根目录里能找到 main.py（防止把网页/错误页当安装包）。"""
+def verify_package(path: Path, sha256: str | None = None) -> None:
+    """下载完后检查：是合法 zip，且根目录里能找到 main.py（防止把网页/错误页当安装包）。
+
+    sha256 可选（裸 hex 或 "sha256:<hex>"）：传了就先流式算文件哈希比对，
+    不一致抛 ValueError；不传保持原有检查。与 download 的校验互为兜底，
+    界面传同一份 asset["sha256"] 即可。
+    """
+    expected = _expected_sha256(sha256)
+    if expected:
+        hasher = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(256 * 1024), b""):
+                hasher.update(chunk)
+        if hasher.hexdigest() != expected:
+            raise ValueError("安装包校验失败：SHA256 不一致，"
+                             "文件可能已损坏或被篡改，已拒绝安装")
     try:
         with zipfile.ZipFile(path) as zf:
             names = zf.namelist()

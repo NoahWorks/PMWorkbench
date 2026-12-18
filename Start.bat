@@ -56,10 +56,12 @@ if errorlevel 1 (
 )
 
 rem 探活：清单指纹对得上不等于包没坏（杀毒软件可能删掉包里的文件）。
-rem 关键包 import 不了就强制重装一遍；重装后还不行给出删 _env 的兜底办法。
+rem 带缓存探活：环境签名没变且上次探活成功在 7 天内时跳过逐个 import（省约 1 秒）；
+rem 签名变化/缓存过期才真 import，失败不写缓存。关键包 import 不了就强制重装
+rem 一遍（重装会改变环境签名，下面的复探必然是完整探活）；还不行给出删 _env 的兜底。
 set "PROBE_TRIED="
 :probe
-"%PYENV%" "%~dp0check_env.py" --probe
+"%PYENV%" "%~dp0check_env.py" --probe-cached "%REQ%" "%ENVDIR%\probe.cache"
 if not errorlevel 1 goto launch
 if defined PROBE_TRIED goto failprobe
 set "PROBE_TRIED=1"

@@ -5,6 +5,10 @@
 
 from __future__ import annotations
 
+import os
+from datetime import date
+from pathlib import Path
+
 from PySide6.QtCore import QEvent, QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
@@ -12,9 +16,18 @@ from PySide6.QtWidgets import (
     QLineEdit, QListWidget, QListWidgetItem, QVBoxLayout, QWidget,
 )
 
+from projects_core.archiver import Archiver
+from projects_core.database import ProjectDatabase
 from projects_core.errtext import explain
 from projects_core.global_search import GlobalSearchService, SearchResult
+from projects_core.molds import MoldStore
+from projects_core.reports import ReportArchiver
+from projects_core.shipping import ShipStore
+from projects_core.srm import Store as SrmStore
+from projects_core.todos import TodoStore
 from .theme import C, FS, RAD, SP
+from .widgets import alive
+from .worker import Worker
 
 # O14：按类型筛选（下拉里显示中文，data 存分组键）
 _TYPE_FILTERS = [
@@ -39,6 +52,62 @@ _KIND_GROUP = {
     "todo_auto": "todo",
 }
 _HISTORY_LIMIT = 8
+
+
+def _path_of(obj, attr: str) -> Path | None:
+    value = getattr(obj, attr, None)
+    if isinstance(value, (str, os.PathLike)) and str(value).strip():
+        return Path(value)
+    return None
+
+
+def _service_paths(service) -> tuple | None:
+    """主线程提取各数据源路径；任一缺失/类型不对返回 None，走替身回退路径。"""
+    db_root = _path_of(getattr(service, "db", None), "root")
+    srm_path = _path_of(getattr(service, "srm_store", None), "path")
+    ship_path = _path_of(getattr(service, "ship_store", None), "path")
+    mold_root = _path_of(getattr(service, "mold_store", None), "root")
+    todo_path = _path_of(getattr(service, "todo_store", None), "path")
+    report_root = _path_of(getattr(service, "report_archiver", None), "root")
+    if None in (db_root, srm_path, ship_path, mold_root, todo_path, report_root):
+        return None
+    today = getattr(service, "today", None)
+    if not isinstance(today, date):
+        today = None
+    return (db_root, srm_path, ship_path, mold_root, todo_path.parent,
+            report_root, today)
+
+
+def _search_in_background(paths, query: str, service):
+    """子线程执行搜索，返回 (结果, 数据源错误列表)。
+
+    主线程的 db/srm_store 是 check_same_thread 的 sqlite 连接，不能跨线程用，
+    所以按路径新建独立 store 构造新服务再查、关连接；paths 为 None
+    （测试替身等拿不到路径）时才直接调原 service.search。
+    """
+    if paths is None:
+        found = service.search(query)
+        return found, list(getattr(service, "last_errors", []) or [])
+    db_root, srm_path, ship_path, mold_root, todo_root, report_root, today = paths
+    db = ProjectDatabase(db_root)
+    srm_store = None
+    try:
+        srm_store = SrmStore(str(srm_path))
+        service2 = GlobalSearchService(
+            db, srm_store=srm_store, ship_store=ShipStore(ship_path),
+            report_archiver=ReportArchiver(
+                db, Archiver(db, report_root), report_root),
+            todo_store=TodoStore(todo_root), mold_store=MoldStore(mold_root),
+            today=today)
+        found = service2.search(query)
+        return found, list(service2.last_errors)
+    finally:
+        for store in (srm_store, db):
+            if store is not None:
+                try:
+                    store.close()
+                except Exception:  # noqa: BLE001  关连接失败不掩盖搜索结果
+                    pass
 
 
 class _ResultRow(QWidget):
@@ -96,6 +165,14 @@ class GlobalSearchDialog(QDialog):
         super().__init__(parent)
         self.service = service
         self._results: list[SearchResult] = []
+        self._found: list[SearchResult] = []   # 上次查询未筛选结果，类型筛选只过滤它
+        self._found_query = ""
+        self._errors: list[str] = []
+        self._generation = 0                   # 每次新查询递增，过期结果丢弃
+        self._searching = False                # 单飞：同时只跑一个后台搜索
+        self._pending: tuple[int, str] | None = None  # 搜索中又来的最新查询
+        self._inflight: tuple[int, str] = (0, "")
+        self._worker: Worker | None = None
         self.setWindowTitle("全局搜索")
         self.setModal(True)
         self.resize(720, 540)
@@ -129,7 +206,7 @@ class GlobalSearchDialog(QDialog):
             self.type_filter.addItem(label, key)
         self.type_filter.setMinimumHeight(40)
         self.type_filter.setMinimumWidth(132)
-        self.type_filter.currentIndexChanged.connect(lambda *_: self.refresh_results())
+        self.type_filter.currentIndexChanged.connect(self._on_filter_changed)
         search_row.addWidget(self.type_filter)
         outer.addLayout(search_row)
 
@@ -181,7 +258,7 @@ class GlobalSearchDialog(QDialog):
         self._timer.setSingleShot(True)
         self._timer.setInterval(140)
         self._timer.timeout.connect(self.refresh_results)
-        self.search_edit.textChanged.connect(lambda *_: self._timer.start())
+        self.search_edit.textChanged.connect(self._on_text_changed)
         self._focus_shortcut = QShortcut(QKeySequence("Ctrl+K"), self)
         self._focus_shortcut.activated.connect(self._focus_search)
         self.refresh_results()
@@ -204,6 +281,10 @@ class GlobalSearchDialog(QDialog):
                 if self._timer.isActive():
                     self._timer.stop()
                     self.refresh_results()
+                if self._searching or self._pending is not None:
+                    # 最新结果还没回来，不激活旧列表，避免跳到过期结果
+                    self.status_label.setText("搜索中…请等结果刷新后再按 Enter 打开")
+                    return True
                 self._activate_current()
                 return True
         return super().eventFilter(obj, event)
@@ -242,17 +323,68 @@ class GlobalSearchDialog(QDialog):
         if completer is not None:
             completer.model().setStringList(self._history)
 
-    def refresh_results(self) -> None:
-        """执行一次只读查询并重建结果列表；空查询只显示使用提示。"""
-        query = self.search_edit.text()
-        try:
-            found = self.service.search(query)
-            errors = list(self.service.last_errors)
-        except Exception as exc:  # noqa: BLE001  对话框自身兜底，不让搜索打断工作
-            found = []
-            errors = [f"搜索暂不可用：{explain(exc)}"]
+    def _on_text_changed(self, _text: str) -> None:
+        self._timer.start()
 
+    def _on_filter_changed(self, _index: int) -> None:
+        # 类型筛选只过滤已有结果，不重新查询数据源
+        self._apply_filter()
+
+    def refresh_results(self) -> None:
+        """触发一次后台查询（单飞）；空查询不启动搜索，只显示使用提示。"""
+        query = self.search_edit.text()
+        self._generation += 1
+        if not query.strip():
+            self._pending = None
+            self._found = []
+            self._found_query = query
+            self._errors = []
+            self._apply_filter()
+            return
+        if self._searching:
+            # 单飞：只记最新待查，当前搜索完成后立刻跑它，中间结果丢弃
+            self._pending = (self._generation, query)
+            self.status_label.setText("搜索中…")
+            return
+        self._start_search(self._generation, query)
+
+    def _start_search(self, generation: int, query: str) -> None:
+        self._searching = True
+        self._inflight = (generation, query)
+        self.status_label.setText("搜索中…")
+        # 路径在主线程提取，子线程只拿路径新建独立连接，不碰主线程 sqlite
+        worker = Worker(_search_in_background, _service_paths(self.service),
+                        query, self.service)
+        self._worker = worker
+        worker.done.connect(self._on_search_done,
+                            Qt.ConnectionType.QueuedConnection)
+        worker.start()
+
+    def _on_search_done(self, result, error) -> None:
+        self._searching = False
+        if not alive(self):
+            return
+        generation, query = self._inflight
+        if self._pending is not None:
+            pending, self._pending = self._pending, None
+            self._start_search(*pending)   # 本次结果已过期，直接跑最新查询
+            return
+        if generation != self._generation:
+            return  # 已被空查询等新状态取代，丢弃过期结果
+        if error is not None:
+            self._found = []
+            self._errors = [f"搜索暂不可用：{explain(error)}"]
+        else:
+            found, errors = result
+            self._found = list(found)
+            self._errors = list(errors)
+        self._found_query = query
+        self._apply_filter()
+
+    def _apply_filter(self) -> None:
+        """按类型筛选过滤上次查询的缓存结果并重建列表，不重新查询。"""
         group = str(self.type_filter.currentData() or "")
+        found = self._found
         if group:
             found = [r for r in found if _KIND_GROUP.get(r.kind, r.kind) == group]
         self._results = found
@@ -268,8 +400,7 @@ class GlobalSearchDialog(QDialog):
             self.result_list.setItemWidget(item, row)
             item.setSizeHint(row.sizeHint().expandedTo(QSize(0, 62)))
 
-        group = str(self.type_filter.currentData() or "")
-        if not query.strip():
+        if not self._found_query.strip():
             message = "输入关键词开始搜索；多个关键词用空格分隔，零件号支持前缀匹配。"
         elif not self._results:
             message = ("当前类型下没有匹配结果，可在右侧切换为「全部类型」。"
@@ -278,11 +409,14 @@ class GlobalSearchDialog(QDialog):
             message = f"找到 {len(self._results)} 条结果"
             if group:
                 message += f"（已按「{self.type_filter.currentText()}」筛选）"
+        errors = self._errors
         if errors:
             message += f"；{len(errors)} 个数据源暂不可用，其余结果仍可打开"
             self.status_label.setToolTip("\n".join(errors))
         else:
             self.status_label.setToolTip("")
+        if self._searching and self.search_edit.text().strip():
+            message = "搜索中…"   # 搜索中切换筛选：旧计数已过期，只提示进行中
         self.status_label.setText(message)
         self.result_list.setVisible(bool(self._results))
         if self._results:
@@ -294,6 +428,9 @@ class GlobalSearchDialog(QDialog):
         return result if isinstance(result, SearchResult) else None
 
     def _activate_item(self, item: QListWidgetItem) -> None:
+        if self._searching or self._pending is not None:
+            self.status_label.setText("搜索中…请等结果刷新后再打开")
+            return
         result = item.data(Qt.ItemDataRole.UserRole)
         if isinstance(result, SearchResult):
             self._remember_query(self.search_edit.text())
@@ -301,6 +438,9 @@ class GlobalSearchDialog(QDialog):
             self.accept()
 
     def _activate_current(self) -> None:
+        if self._searching or self._pending is not None:
+            self.status_label.setText("搜索中…请等结果刷新后再打开")
+            return
         result = self.current_result()
         if result is not None:
             self._remember_query(self.search_edit.text())

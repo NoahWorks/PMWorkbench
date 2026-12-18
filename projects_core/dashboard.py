@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from datetime import date
+from functools import lru_cache
 
 from .models import Project
 from .shipping import parse_date
@@ -20,17 +21,33 @@ CLOSED = ("已取消", "暂停")
 REQUIRED_DOCS = (("模具 PO", "mold_po"),)
 KEY_ALIASES = {"FOT": ("fot", "首次送样", "送样"), "OTS": ("ots", "工装样件"),
                "PPAP": ("ppap", "psw"), "SOP": ("sop", "量产")}
+# 别名表预计算成元组，节点去重时不再反复取 dict 视图
+_KEY_ALIASES_ITEMS = tuple(KEY_ALIASES.items())
+
+_PDATE_RE = re.compile(r"(\d{4})[-./](\d{1,2})[-./](\d{1,2})")
+_RESIDUAL_RE = re.compile(r"[\s\-_·/()（）:：]+")
 
 
-def pdate(sv) -> date | None:
-    """宽松日期解析：2026-11-10 / 2026.11.10 / 2026/11/10"""
-    m = re.search(r"(\d{4})[-./](\d{1,2})[-./](\d{1,2})", str(sv or ""))
+@lru_cache(maxsize=4096)
+def _pdate_text(text: str) -> date | None:
+    m = _PDATE_RE.search(text)
     if not m:
         return None
     try:
         return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
     except ValueError:
         return None
+
+
+def pdate(sv) -> date | None:
+    """宽松日期解析：2026-11-10 / 2026.11.10 / 2026/11/10（节点日期高度重复，带缓存）"""
+    return _pdate_text(str(sv or ""))
+
+
+@lru_cache(maxsize=256)
+def _residual_aliases(key_names: tuple) -> tuple:
+    """残差计算要剔除的别名（小写、长者优先），按命中的别名组缓存。"""
+    return tuple(sorted((a.lower() for a in key_names), key=len, reverse=True))
 
 
 @dataclass
@@ -108,21 +125,29 @@ def build_dashboard(projects: list[Project], ships: list[dict],
         if p.status == "未登记":
             continue
         closed = p.status in CLOSED
+        display_name = p.display_name   # 属性现算，卡片/待办/里程碑表共用一份
+        part_nos = p.part_nos
 
-        # 节点：全部带日期的里程碑，按日期排序，同日期同义去重
-        nodes = [(pdate(m.date), m) for m in p.milestones if pdate(m.date)]
+        # 节点：全部带日期的里程碑，按日期排序，同日期同义去重（每节点只解析一次日期）
+        nodes = []
+        for m in p.milestones:
+            dt = pdate(m.date)
+            if dt:
+                nodes.append((dt, m))
         dedup, seen = [], set()
         # 同日同义节点去重时，未完成的排在前面优先保留
         for dt, m in sorted(nodes, key=lambda x: (x[0], x[1].done)):
-            key_names = tuple(a for k, v in KEY_ALIASES.items() if k in m.name.upper() or
-                              any(x in m.name.lower() for x in v) for a in v)
+            name_upper, name_lower = m.name.upper(), m.name.lower()
+            key_names = tuple(a for k, v in _KEY_ALIASES_ITEMS
+                              if k in name_upper or any(x in name_lower for x in v)
+                              for a in v)
             # 签名收紧：别名之外还要比对去掉别名后的残差，避免「送样评审」
             # 与「送样确认」这类同含别名、实为不同节点被误去重；
             # 纯别名写法（FOT / 首次送样）残差同为空，仍能去重。
-            residual = m.name.lower()
-            for alias in sorted(key_names, key=len, reverse=True):
-                residual = residual.replace(alias.lower(), "")
-            residual = re.sub(r"[\s\-_·/()（）:：]+", "", residual)
+            residual = name_lower
+            for alias in _residual_aliases(key_names):
+                residual = residual.replace(alias, "")
+            residual = _RESIDUAL_RE.sub("", residual)
             sig = (dt, key_names, residual) if key_names else (dt, (), residual)
             if sig in seen:
                 continue
@@ -149,13 +174,13 @@ def build_dashboard(projects: list[Project], ships: list[dict],
                 miss.append(label)
         if not dedup:
             miss.append("开发节点")
-        if not p.part_nos:
+        if not part_nos:
             miss.append("零件号")
         blocker = ("待补：" + "、".join(miss)) if miss and not closed else ""
         if miss and not closed:
             # 「待补资料」原来只写进项目卡片的提示，从没进过必办清单（这一类永远不会被生成）
             todo.append(TodoItem("待补资料", "待补：" + "、".join(miss),
-                                 p.id, p.display_name, level="normal"))
+                                 p.id, display_name, level="normal"))
 
         action = ""
         if not closed and nxt:
@@ -167,8 +192,8 @@ def build_dashboard(projects: list[Project], ships: list[dict],
                 action = f"{days_left} 天后：{nxt[1].name}"
 
         dash.projects.append(ProjectCard(
-            id=p.id, name=p.display_name, code=p.code, oem=p.oem, plant=p.plant,
-            status=p.status, closed=closed, parts=" / ".join(p.part_nos),
+            id=p.id, name=display_name, code=p.code, oem=p.oem, plant=p.plant,
+            status=p.status, closed=closed, parts=" / ".join(part_nos),
             stage=_stage(p, closed),
             milestone=(nxt[1].name if nxt else ""),
             plan_date=(nxt[0].isoformat() if nxt else ""),
@@ -181,14 +206,14 @@ def build_dashboard(projects: list[Project], ships: list[dict],
                 continue
             dl = (dt - today).days
             dash.milestones.append({
-                "project_id": p.id, "project": p.display_name, "name": m.name,
+                "project_id": p.id, "project": display_name, "name": m.name,
                 "plan_date": dt.isoformat(), "days_left": dl, "note": m.note,
                 "deliverables": getattr(m, "deliverables", "") or "", "done": m.done})
             if m.done:
                 continue
             if dl <= days:
                 todo.append(TodoItem("开发节点", f"{m.name}" + (f"（{m.note}）" if m.note else ""),
-                                     p.id, p.display_name, due=dt.isoformat(),
+                                     p.id, display_name, due=dt.isoformat(),
                                      days_left=dl, level=_level(dl)))
 
     # 发货记录按 id 去重（无 id 的逐行保留）：重复记录不重复生成待办/KPI

@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QUrl
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame,
@@ -461,7 +461,13 @@ class MoldPage(QWidget):
         self.search.setObjectName("search")
         self.search.setClearButtonEnabled(True)
         self.search.setPlaceholderText("搜索模具 / 项目 / 零件 / 供应商 / 留档文件名")
-        self.search.textChanged.connect(self.refresh)
+        # 搜索防抖：连续输入时等停顿约 180ms 再刷新，避免每敲一个字符就全表重填；
+        # 状态筛选切换仍立即刷新（见下方 status_filter 的连接）
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(180)
+        self._search_timer.timeout.connect(self.refresh)
+        self.search.textChanged.connect(self._queue_search_refresh)
         self.status_filter = QComboBox()
         self.status_filter.addItems(["未归档", "全部状态", *STATUSES])
         self.status_filter.currentTextChanged.connect(self.refresh)
@@ -483,7 +489,17 @@ class MoldPage(QWidget):
         self.empty_hint = table_empty_hint(self.table, "")
         layout.addWidget(self.table, 1)
 
+    def _queue_search_refresh(self, *_args):
+        """搜索文字变了：重启防抖定时器，停顿后才真正刷新。"""
+        self._search_timer.start()
+
     def refresh(self, *_args, select_id: str | None = None):
+        # 本次刷新已按当前搜索文字渲染，待执行的防抖刷新多余，停掉避免重复全表重填。
+        # select_mold 清空搜索框会先触发防抖、随后又显式 refresh，靠这里停掉定时器，
+        # 选中不会被防抖延迟，也不会在 180ms 后又刷一遍把选中冲掉。
+        timer = getattr(self, "_search_timer", None)
+        if timer is not None:
+            timer.stop()
         selected = select_id or self.selected_id()
         records = self.store.list(include_archived=True)
         summary = self.store.kpis()

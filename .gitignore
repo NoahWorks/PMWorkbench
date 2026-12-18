@@ -1,0 +1,39 @@
+# 运行环境与虚拟环境（Start.bat 自动重建，不要提交）
+_env/
+.venv*/
+venv/
+
+# Python 字节码与测试缓存
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# 发布包与构建产物（用 tools/make_release.py 重新生成）
+*.zip
+dist/
+build/
+Update.bat.new
+
+# 本地数据、备份与日志（用户数据不在仓库里；误放进来也不要提交）
+_备份/
+_日志/
+data/
+*.db
+*.sqlite
+*.sqlite-*
+settings.json
+.settings.json
+probe.cache
+req.stamp
+*.log
+
+# 临时文件与 Office 锁文件
+*.tmp
+~$*
+
+# IDE 与操作系统
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini

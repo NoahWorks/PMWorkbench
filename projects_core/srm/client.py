@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 import time
 import threading
 import html as H
@@ -14,7 +15,17 @@ from dataclasses import dataclass, field
 from typing import Callable
 from urllib.parse import quote, urljoin, urlparse, urlunsplit
 
-import requests
+
+def _load_requests():
+    """首次真正发请求时才加载 requests（较重），保持解析 / 存储等轻量入口可独立使用。
+
+    加载后注入模块全局，后续 `requests.Session` 等写法不变；
+    类型标注因 `from __future__ import annotations` 不在运行时求值。
+    """
+    global requests
+    if "requests" not in globals():
+        import requests
+    return requests
 
 BASE = "https://suppliers.valeo.com"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0 Safari/537.36"
@@ -161,22 +172,24 @@ class StageItem:
 
 def _why(e: Exception) -> str:
     """把异常压成一句人能看懂的中文原因，用于界面提示（不出现英文原文与堆栈）。"""
-    import requests as _rq
     if type(e).__name__ in ("LoginExpired", "PortalParseError", "SyncCancelled", "PortalSyncError"):
         return str(e) or "门户同步未完成"
-    if isinstance(e, _rq.Timeout):
-        return "请求超时"
-    if isinstance(e, _rq.HTTPError):
-        code = getattr(getattr(e, "response", None), "status_code", "")
-        if code == 429:
-            return "请求过于频繁（429）"
-        if code in (500, 502, 503, 504):
-            return f"门户服务异常（{code}）"
-        return f"门户返回了异常状态（{code}）" if code else "门户返回了异常状态"
-    if isinstance(e, _rq.ConnectionError):
-        return "网络连接中断"
-    if isinstance(e, _rq.RequestException):
-        return "门户请求未能完成"
+    # requests 异常必然意味着 requests 已加载；没加载时不为判型去加载它
+    _rq = sys.modules.get("requests")
+    if _rq is not None:
+        if isinstance(e, _rq.Timeout):
+            return "请求超时"
+        if isinstance(e, _rq.HTTPError):
+            code = getattr(getattr(e, "response", None), "status_code", "")
+            if code == 429:
+                return "请求过于频繁（429）"
+            if code in (500, 502, 503, 504):
+                return f"门户服务异常（{code}）"
+            return f"门户返回了异常状态（{code}）" if code else "门户返回了异常状态"
+        if isinstance(e, _rq.ConnectionError):
+            return "网络连接中断"
+        if isinstance(e, _rq.RequestException):
+            return "门户请求未能完成"
     if isinstance(e, PortalParseError):
         return str(e) or "门户页面解析失败"
     if isinstance(e, OSError):
@@ -362,7 +375,7 @@ class ValeoClient:
         self.user = "" if user is None else str(user).strip()
         self.password = "" if password is None else str(password)
         self.delay = _norm_delay(delay)
-        self.s = requests.Session()
+        self.s = _load_requests().Session()
         self.s.headers.update({"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"})
         self.logged_in = False
         self.list_complete = True      # 最近一次总表是否完整（分页没有被截断）
@@ -512,7 +525,7 @@ class ValeoClient:
     # ---------- 详情 ----------
     def clone_session(self) -> requests.Session:
         """给并发线程用的独立 Session：共用登录 Cookie，避免多线程抢同一个连接池。"""
-        s = requests.Session()
+        s = _load_requests().Session()
         s.headers.update(self.s.headers)
         s.cookies.update(self.s.cookies)
         return s
@@ -734,7 +747,7 @@ class ValeoClient:
                     return kind, row.process_id, key, None, str(e), False
                 except Exception as e:               # noqa: BLE001
                     if attempt == 1 and isinstance(
-                            e, (requests.RequestException, TimeoutError)):
+                            e, (_load_requests().RequestException, TimeoutError)):
                         time.sleep(0.5)              # 网络抖动重试一次，解析错误不重试
                         continue
                     return kind, row.process_id, key, None, _why(e), False

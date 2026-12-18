@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
-from .jsonstore import dump_json, load_json
+from .jsonstore import dump_json, file_lock, load_json
 from .trash import put, rollback
 
 FILENAME = "_待办.json"
@@ -93,7 +93,7 @@ class TodoStore:
 
     def load(self):
         """读手动待办文件。文件损坏时原文件留底到 `_备份/损坏留底/`，再按空列表处理。"""
-        with _LOCK:
+        with _LOCK, file_lock(self.path):  # 跨进程锁：两实例同开不互相覆盖
             sig = self._signature()   # 读前取签名，读期间被改过下次会重读
             self.items = []
             raw, _err = load_json(self.path, None, label="手动待办（_待办.json）",
@@ -125,7 +125,7 @@ class TodoStore:
             self.load()
 
     def save(self):
-        with _LOCK:
+        with _LOCK, file_lock(self.path):  # 跨进程锁：两实例同开不互相覆盖
             self.path.parent.mkdir(parents=True, exist_ok=True)
             dump_json(self.path, [asdict(t) for t in self.items])
             self._sig = self._signature()
@@ -133,7 +133,7 @@ class TodoStore:
     # ---------------------------------------------------------------- 增删改
     def add(self, text: str, project_id: int | None = None, project_name: str = "",
             due: str = "", part_no: str = "") -> ManualTodo:
-        with _LOCK:
+        with _LOCK, file_lock(self.path):  # 跨进程锁：两实例同开不互相覆盖
             self._reload_if_changed()
             t = ManualTodo(id=uuid.uuid4().hex[:12], project_id=_as_int(project_id),
                            project_name=_as_text(project_name), text=_as_text(text).strip(),
@@ -147,7 +147,7 @@ class TodoStore:
             return t
 
     def update(self, tid: str, **changes) -> ManualTodo | None:
-        with _LOCK:
+        with _LOCK, file_lock(self.path):  # 跨进程锁：两实例同开不互相覆盖
             self._reload_if_changed()
             t = next((x for x in self.items if x.id == tid), None)
             if not t:
@@ -171,7 +171,7 @@ class TodoStore:
         - 清单保存失败 → 撤回刚放进回收站的条目并抛异常，清单保持不变。
         条目不存在时返回 False。
         """
-        with _LOCK:
+        with _LOCK, file_lock(self.path):  # 跨进程锁：两实例同开不互相覆盖
             self._reload_if_changed()
             gone = next((x for x in self.items if x.id == tid), None)
             if gone is None:
@@ -188,7 +188,7 @@ class TodoStore:
             return True
 
     def toggle(self, tid: str) -> ManualTodo | None:
-        with _LOCK:
+        with _LOCK, file_lock(self.path):  # 跨进程锁：两实例同开不互相覆盖
             self._reload_if_changed()
             t = next((x for x in self.items if x.id == tid), None)
             if t:

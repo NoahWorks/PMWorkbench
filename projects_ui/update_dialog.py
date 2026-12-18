@@ -220,7 +220,10 @@ class UpdateDialog(QDialog):
         # bind_progress 会把 progress 接到 Worker.progress 信号、cancelled 接到
         # Worker.cancel。以前把 _on_progress 直接传进子线程，回调在子线程里改控件，
         # 且 cancelled 写死 False 永远取消不了。
-        w = Worker(updatecheck.download, self.asset["url"], dest)
+        # 带上发布方公布的 SHA256（GitHub asset digest）边下边校验，
+        # 不符直接拒绝，不让被篡改/损坏的包进入升级流程；无 digest 时保持兼容。
+        sha256 = (self.asset.get("sha256") or self.info.get("sha256") or None)
+        w = Worker(updatecheck.download, self.asset["url"], dest, sha256=sha256)
         w.bind_progress()
         self._worker = w
         w.progress.connect(self._on_progress, Qt.ConnectionType.QueuedConnection)
@@ -251,7 +254,9 @@ class UpdateDialog(QDialog):
             return
         path = Path(result)
         try:
-            updatecheck.verify_package(path)
+            sha256 = ((self.asset or {}).get("sha256")
+                      or self.info.get("sha256") or None)
+            updatecheck.verify_package(path, sha256=sha256)
         except Exception as exc:      # noqa: BLE001  直接给用户看原因
             path.unlink(missing_ok=True)
             self._cleanup_copied()

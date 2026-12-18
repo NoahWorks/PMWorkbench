@@ -390,6 +390,32 @@ class ProjectDatabase:
         row = self.conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
         return self._row_to_project(row) if row else None
 
+    def get_projects(self, project_ids) -> dict[int, Project]:
+        """按 id 批量取项目（含文件统计），返回 {id: Project}，不存在的 id 不在结果里。
+
+        搜索等场景一次要补齐一批项目时用，避免逐个 get_project 的 N+1 查询；
+        单个项目的字段填充与 get_project 一致。
+        """
+        ids = list(dict.fromkeys(project_ids))   # 去重保序
+        out: dict[int, Project] = {}
+        # 分批绑定参数，避开 SQLite 变量数上限
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            marks = ", ".join("?" * len(chunk))
+            # 项目行与文件统计分开查：直接 LEFT JOIN files 再 GROUP BY 会把
+            # 项目宽行按文件数复制一遍，反而比逐个查还慢。
+            stats = {
+                r["project_id"]: (r["n"], r["s"]) for r in self.conn.execute(
+                    f"SELECT project_id, COUNT(*) AS n, COALESCE(SUM(size), 0) AS s "
+                    f"FROM files WHERE project_id IN ({marks}) GROUP BY project_id",
+                    chunk)}
+            for row in self.conn.execute(
+                    f"SELECT * FROM projects WHERE id IN ({marks})", chunk):
+                p = self._row_to_project(row, with_stats=False)
+                p.file_count, p.total_size = stats.get(p.id, (0, 0))
+                out[p.id] = p
+        return out
+
     def _write_part_index(self, project_id: int, parts_json) -> None:
         """重写某项目的零件号索引行（parts_json 为即将落库的 parts 原文）。"""
         self.conn.execute("DELETE FROM part_index WHERE project_id = ?", (project_id,))
@@ -584,15 +610,27 @@ class ProjectDatabase:
         return out
 
     def search_projects_fts(self, match_expr: str) -> list[Project]:
+        # 一次 JOIN 取回项目行 + 文件统计（旧版逐 id 查项目、再逐个查文件统计，
+        # 命中多少项目就是 2 倍条数的小查询）；仍按 FTS rank 排序。
+        # 文件统计用聚合子查询一次算好再 JOIN：直接 LEFT JOIN files 明细
+        # 再 GROUP BY 会把项目宽行按文件数复制，反而更慢。
         rows = self.conn.execute(
-            "SELECT rowid FROM project_fts WHERE project_fts MATCH ? ORDER BY rank",
+            """SELECT p.*, COALESCE(s.n, 0) AS _file_count,
+                      COALESCE(s.s, 0) AS _total_size
+               FROM project_fts
+               JOIN projects p ON p.id = project_fts.rowid
+               LEFT JOIN (SELECT project_id, COUNT(*) AS n,
+                                 COALESCE(SUM(size), 0) AS s
+                          FROM files GROUP BY project_id) s
+                      ON s.project_id = p.id
+               WHERE project_fts MATCH ?
+               ORDER BY rank""",
             (match_expr,)).fetchall()
         out = []
-        for r in rows:
-            row = self.conn.execute(
-                "SELECT * FROM projects WHERE id=?", (r["rowid"],)).fetchone()
-            if row:
-                out.append(self._row_to_project(row))
+        for row in rows:
+            p = self._row_to_project(row, with_stats=False)
+            p.file_count, p.total_size = row["_file_count"], row["_total_size"]
+            out.append(p)
         return out
 
     def search_file_rows(self, match_expr: str, limit: int = 50000) -> list[sqlite3.Row]:
@@ -610,15 +648,14 @@ class ProjectDatabase:
                FROM file_fts JOIN files f ON f.id = file_fts.rowid
                WHERE file_fts MATCH ? ORDER BY rank LIMIT ?""",
             (match_expr, limit)).fetchall()
-        proj_cache: dict[int, Project | None] = {}
+        # 所属项目批量取回，不再逐个 get_project
+        proj_cache = self.get_projects([r["project_id"] for r in rows])
         out = []
         for r in rows:
             pid = r["project_id"]
-            if pid not in proj_cache:
-                proj_cache[pid] = self.get_project(pid)
             out.append(FileEntry(
                 id=r["id"], project_id=pid, rel_path=r["rel_path"],
                 filename=r["filename"], size=r["size"], mtime=r["mtime"],
                 category=r["category"], folder=r["folder"],
-                project=proj_cache[pid]))
+                project=proj_cache.get(pid)))
         return out

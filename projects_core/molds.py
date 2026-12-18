@@ -20,7 +20,7 @@ import uuid
 from datetime import date, datetime
 from pathlib import Path
 
-from .jsonstore import dump_json, load_json
+from .jsonstore import dump_json, file_lock, load_json
 
 DATA_DIR = "_模具"
 DATA_FILENAME = "molds.json"
@@ -259,7 +259,7 @@ class MoldStore:
         return result
 
     def create(self, payload: dict) -> dict:
-        with _LOCK:
+        with _LOCK, file_lock(self.path):  # 跨进程锁：两实例同开不互相覆盖
             self._reload_if_changed()
             return self._create(payload)
 
@@ -279,7 +279,7 @@ class MoldStore:
         return self.get(record["id"])
 
     def update(self, mold_id: str, payload: dict) -> dict:
-        with _LOCK:
+        with _LOCK, file_lock(self.path):  # 跨进程锁：两实例同开不互相覆盖
             self._reload_if_changed()
             return self._update(mold_id, payload)
 
@@ -318,7 +318,7 @@ class MoldStore:
 
     def archive(self, mold_id: str) -> dict:
         """仅归档，不删除 JSON 记录、快照或任何源文件。"""
-        with _LOCK:
+        with _LOCK, file_lock(self.path):  # 跨进程锁：两实例同开不互相覆盖
             self._reload_if_changed()
             return self._archive(mold_id)
 
@@ -338,7 +338,7 @@ class MoldStore:
 
     def add_snapshot(self, mold_id: str, source_path: Path | str, kind: str) -> dict:
         """复制一个快照并登记 hash；同名文件用递增序号保留多个版本。"""
-        with _LOCK:
+        with _LOCK, file_lock(self.path):  # 跨进程锁：两实例同开不互相覆盖
             self._reload_if_changed()
             return self._add_snapshot(mold_id, source_path, kind)
 
