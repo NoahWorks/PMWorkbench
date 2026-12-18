@@ -18,7 +18,18 @@ from projects_core.shipping_import import (
 )
 from . import msg as Msg
 from .theme import C
-from .widgets import style_table
+from .widgets import alive, style_table
+from .worker import Worker
+
+_STEP_TEXT = "1 选择文件　→　2 字段映射　→　3 导入预览　→　4 结果"
+
+
+def _undo_check(store):
+    """子线程查可撤销批次与影响范围；无批次返回 None。确认弹窗回主线程弹。"""
+    batch = latest_import(store)
+    if batch is None:
+        return None
+    return preview_undo(store, batch["batch_id"])
 
 
 class ShippingImportDialog(QDialog):
@@ -36,7 +47,11 @@ class ShippingImportDialog(QDialog):
         self.result = None
         self.undo_result = None
         self.mapping_combos = {}
-        self._busy = False          # 正在写台账（导入/撤销）时禁止关闭对话框
+        self._busy = False          # 后台文件 IO（读 Excel/写台账等）期间禁止关闭与重复操作
+        self._worker: Worker | None = None
+        self._busy_snapshot: list[tuple[object, bool]] = []  # 忙碌前各控件可用状态
+        self._inspect_path: Path | None = None
+        self._undo_preview = None
         self.setWindowTitle("发货 Excel 智能导入")
         self.setModal(True)
         self.setMinimumSize(900, 620)
@@ -48,7 +63,7 @@ class ShippingImportDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(12)
-        self.step_label = QLabel("1 选择文件　→　2 字段映射　→　3 导入预览　→　4 结果")
+        self.step_label = QLabel(_STEP_TEXT)
         self.step_label.setStyleSheet(f"font-size: 12px; color: {C['text_sub']}; border: none;")
         layout.addWidget(self.step_label)
         self.pages = QStackedWidget()
@@ -89,9 +104,9 @@ class ShippingImportDialog(QDialog):
         self.file_label.setTextFormat(Qt.TextFormat.PlainText)   # 文件路径不能按富文本解析
         self.file_label.setStyleSheet(f"color: {C['text_sub']}; border: none;")
         row.addWidget(self.file_label, 1)
-        browse = QPushButton("浏览…")
-        browse.clicked.connect(self._choose_file)
-        row.addWidget(browse)
+        self.btn_browse = QPushButton("浏览…")
+        self.btn_browse.clicked.connect(self._choose_file)
+        row.addWidget(self.btn_browse)
         layout.addLayout(row)
         sheet_row = QHBoxLayout()
         sheet_row.addWidget(QLabel("工作表"))
@@ -211,16 +226,59 @@ class ShippingImportDialog(QDialog):
         else:
             self.btn_next.setEnabled(True)
 
+    def _busy_widgets(self):
+        widgets = [self.btn_next, self.btn_back, self.btn_cancel,
+                   self.btn_undo_start, self.btn_undo_result,
+                   self.btn_export_errors, self.btn_browse,
+                   self.sheet_combo, self.policy_combo]
+        widgets.extend(self.mapping_combos.values())
+        return widgets
+
+    def _start_worker(self, fn, args, callback, busy_text, kwargs=None) -> bool:
+        """单飞启动后台任务：忙碌期间禁用导航/取消/撤销等按钮，step_label 显示进行中。
+
+        store 是文件台账 + RLock，线程安全；preview 对象跨线程传递也没问题。
+        """
+        if self._busy:
+            return False
+        self._busy = True
+        self._busy_snapshot = [(w, w.isEnabled()) for w in self._busy_widgets()]
+        for widget, _enabled in self._busy_snapshot:
+            widget.setEnabled(False)
+        self.step_label.setText(busy_text)
+        worker = Worker(fn, *args, **(kwargs or {}))
+        self._worker = worker
+        worker.done.connect(callback, Qt.ConnectionType.QueuedConnection)
+        worker.start()
+        return True
+
+    def _finish_busy(self) -> None:
+        self._busy = False
+        for widget, enabled in self._busy_snapshot:
+            if alive(widget):
+                widget.setEnabled(enabled)
+        self._busy_snapshot = []
+        self.step_label.setText(_STEP_TEXT)
+        self._go(self.pages.currentIndex())   # 导航按钮按当前页状态恢复
+
     def _choose_file(self):
+        if self._busy:
+            return
         path, _ = QFileDialog.getOpenFileName(self, "选择发货 Excel", "", "Excel (*.xlsx *.xlsm)")
         if not path:
             return
-        try:
-            infos = inspect_workbook(Path(path))
-        except Exception as exc:
-            Msg.warn(self, "无法读取 Excel", str(exc))
+        self._inspect_path = Path(path)
+        self._start_worker(inspect_workbook, (self._inspect_path,),
+                           self._on_inspect_done, "正在读取 Excel…")
+
+    def _on_inspect_done(self, infos, error):
+        if not alive(self):
             return
-        self.path = Path(path)
+        self._finish_busy()
+        if error is not None:
+            Msg.warn(self, "无法读取 Excel", str(error))
+            return
+        self.path = self._inspect_path
         self.sheet_infos = infos
         self.file_label.setText(str(self.path))
         self.file_label.setToolTip(str(self.path))
@@ -261,6 +319,8 @@ class ShippingImportDialog(QDialog):
         return out
 
     def _make_preview(self):
+        if self._busy:
+            return
         mapping = self._mapping()
         # 同一 Excel 列映射到多个字段多半是选错了：直接阻止并指出冲突，
         # 否则两个字段会静默读到同一列的值
@@ -277,14 +337,20 @@ class ShippingImportDialog(QDialog):
                      "同一 Excel 列不能同时映射到多个台账字段，请调整：\n"
                      + "\n".join(dups))
             return
-        try:
-            self.preview = build_preview(
-                self.store, self.path, mapping,
-                sheet_name=self.sheet_combo.currentData(),
-                duplicate_policy=self.policy_combo.currentData())
-        except Exception as exc:
-            Msg.warn(self, "无法生成预览", str(exc))
+        self._start_worker(
+            build_preview, (self.store, self.path, mapping),
+            self._on_preview_done, "正在生成导入预览…",
+            kwargs={"sheet_name": self.sheet_combo.currentData(),
+                    "duplicate_policy": self.policy_combo.currentData()})
+
+    def _on_preview_done(self, preview, error):
+        if not alive(self):
             return
+        self._finish_busy()
+        if error is not None:
+            Msg.warn(self, "无法生成预览", str(error))
+            return
+        self.preview = preview
         self._fill_preview()
         self._go(2)
 
@@ -325,14 +391,20 @@ class ShippingImportDialog(QDialog):
             f"预览指纹：{preview.fingerprint[:12]}…　确认时会再次校验台账版本，防止盲写。")
 
     def _commit(self):
-        self._busy = True
-        try:
-            self.result = commit_preview(self.store, self.preview, self.preview.fingerprint)
-        except Exception as exc:
-            Msg.warn(self, "导入未执行", str(exc))
+        if self._busy or self.preview is None:
             return
-        finally:
-            self._busy = False
+        self._start_worker(
+            commit_preview, (self.store, self.preview, self.preview.fingerprint),
+            self._on_commit_done, "正在导入发货台账…")
+
+    def _on_commit_done(self, result, error):
+        if not alive(self):
+            return
+        self._finish_busy()
+        if error is not None:
+            Msg.warn(self, "导入未执行", str(error))
+            return
+        self.result = result
         self.result_label.setText(
             f"导入完成：新增 {self.result.created}，更新 {self.result.updated}，"
             f"跳过重复 {self.result.skipped_duplicates}，错误 {self.result.errors}。\n\n"
@@ -344,27 +416,39 @@ class ShippingImportDialog(QDialog):
         self._go(3)
 
     def _export_errors(self):
-        if not self.preview or not self.preview.issues:
+        if self._busy or not self.preview or not self.preview.issues:
             return
         path, _ = QFileDialog.getSaveFileName(self, "导出导入错误", "发货导入错误.xlsx", "Excel (*.xlsx)")
         if not path:
             return
-        try:
-            out = export_issues(self.preview.issues, Path(path))
-        except Exception as exc:
-            Msg.warn(self, "错误清单导出失败", str(exc))
+        self._start_worker(export_issues, (self.preview.issues, Path(path)),
+                           self._on_export_done, "正在导出错误清单…")
+
+    def _on_export_done(self, out, error):
+        if not alive(self):
+            return
+        self._finish_busy()
+        if error is not None:
+            Msg.warn(self, "错误清单导出失败", str(error))
             return
         Msg.info(self, "导出完成", f"错误清单已保存到：\n{out}")
 
     def _undo_last(self):
-        try:
-            batch = latest_import(self.store)
-            if batch is None:
-                Msg.info(self, "撤销导入", "没有可撤销的发货导入批次。")
-                return
-            preview = preview_undo(self.store, batch["batch_id"])
-        except Exception as exc:
-            Msg.warn(self, "无法检查撤销范围", str(exc))
+        if self._busy:
+            return
+        # latest_import + preview_undo 是文件 IO，后台查；确认弹窗回主线程弹
+        self._start_worker(_undo_check, (self.store,),
+                           self._on_undo_check_done, "正在检查撤销范围…")
+
+    def _on_undo_check_done(self, preview, error):
+        if not alive(self):
+            return
+        self._finish_busy()
+        if error is not None:
+            Msg.warn(self, "无法检查撤销范围", str(error))
+            return
+        if preview is None:
+            Msg.info(self, "撤销导入", "没有可撤销的发货导入批次。")
             return
         trash_count = sum(entry.action == "trash" for entry in preview.actionable)
         restore_count = sum(entry.action == "restore" for entry in preview.actionable)
@@ -381,14 +465,19 @@ class ShippingImportDialog(QDialog):
         if not Msg.ask(self, "确认撤销上次发货导入", text,
                        yes="确认撤销", no="取消", danger=True):
             return
-        self._busy = True
-        try:
-            self.undo_result = undo_import(self.store, preview, preview.fingerprint, confirmed=True)
-        except Exception as exc:
-            Msg.warn(self, "撤销未执行", str(exc))
+        self._undo_preview = preview
+        self._start_worker(
+            undo_import, (self.store, preview, preview.fingerprint),
+            self._on_undo_done, "正在撤销上次导入…", kwargs={"confirmed": True})
+
+    def _on_undo_done(self, undo_result, error):
+        if not alive(self):
             return
-        finally:
-            self._busy = False
+        self._finish_busy()
+        if error is not None:
+            Msg.warn(self, "撤销未执行", str(error))
+            return
+        self.undo_result = undo_result
         # 撤销成功后禁用两个入口：再点会撤销到更早的批次，容易误撤
         self.btn_undo_start.setEnabled(False)
         self.btn_undo_result.setEnabled(False)
@@ -401,7 +490,7 @@ class ShippingImportDialog(QDialog):
             self.result_label.setText(self.result_label.text() + "\n\n该批次已执行撤销。")
 
     def reject(self):
-        if self._busy:      # 写台账途中 Esc/关闭不能把对话框先销毁
+        if self._busy:      # 后台 IO 途中 Esc/关闭不能把对话框先销毁
             return
         super().reject()
 
@@ -420,6 +509,8 @@ class ShippingImportDialog(QDialog):
             self.reject()
 
     def _next(self):
+        if self._busy:
+            return
         index = self.pages.currentIndex()
         if index == 0:
             self._show_mapping()
@@ -431,6 +522,8 @@ class ShippingImportDialog(QDialog):
             self.accept()
 
     def _back(self):
+        if self._busy:
+            return
         index = self.pages.currentIndex()
         if index in (1, 2):
             self._go(index - 1)

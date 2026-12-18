@@ -64,7 +64,7 @@ class MobileDashboardDialog(QDialog):
         card.setObjectName("card")
         card.setStyleSheet(
             f"QFrame#card {{ background: {C['card']}; border: 1px solid {C['border']};"
-            " border-radius: 10px; }}")
+            " border-radius: 10px; }")
         row = QHBoxLayout(card)
         row.setContentsMargins(18, 18, 18, 18)
         row.setSpacing(20)

@@ -299,6 +299,12 @@ class SrmPage(QWidget):
         self._uis_imported_at = ""             # 导入时间
         self._uis_path = ""                    # 导入文件的完整路径（下次导入从这里开始选）
         self._workers: list[Worker] = []
+        # 导出 / UIS 导入的后台线程单独登记，不进 _workers：同步靠 _workers 判忙，
+        # 导出中不该把同步也挡住
+        self._export_worker: Worker | None = None
+        self._export_ctx: tuple | None = None      # (路径, 范围说明, 是否事项清单)
+        self._uis_worker: Worker | None = None
+        self._uis_path_pending = ""                # 正在后台读取的 UIS 文件
         self._filling = False
         self._data_ver = 0            # 库里的数据每变一次 +1（明细表据此判断要不要重建）
         self._items_token = None      # 明细表当前显示的是 (流程号, 数据版本, 阶段筛选)
@@ -1077,6 +1083,8 @@ class SrmPage(QWidget):
 
     def export_selected_item(self):
         """导出当前选中事项的零件清单（含未完成数与完成时间）。"""
+        if self._export_busy():
+            return
         r = self.tb_summ.currentRow()
         if r < 0:
             Msg.info(self, "导出事项清单", "请先在「按事项汇总」里选中一个事项。")
@@ -1092,12 +1100,7 @@ class SrmPage(QWidget):
         if not path:
             return
         keep, scope = self._export_scope()
-        try:
-            export_mod.export_item_list(self.store, stage, name, path, keep=keep)
-        except Exception as e:
-            Msg.warn(self, "导出失败", _err_text(e))
-            return
-        Msg.info(self, "导出完成", f"已导出：\n{path}\n\n本表只列该事项未完成的零件。\n{scope}")
+        self._start_export(path, scope, keep, stage=stage, name=name)
 
     def _on_item_stage_changed(self, _index: int = 0):
         """明细区的阶段筛选变了：必须重建明细表。"""
@@ -1406,17 +1409,35 @@ class SrmPage(QWidget):
         SrmChangesDialog(self.store, self).exec()
 
     def import_uis_excel(self):
-        """选择并读取项目经理发的 UIS 跟踪表，把 Valeo FDPR 填进零件表。"""
+        """选择并读取项目经理发的 UIS 跟踪表，把 Valeo FDPR 填进零件表。
+
+        读 Excel 放后台线程（大表解析会卡界面）；赋值、存缓存、刷新、缺失报告
+        都要碰界面和主线程数据，留在完成回调里做。
+        """
+        w = getattr(self, "_uis_worker", None)
+        if w is not None and w.isRunning():
+            return
         start = str(Path(self._uis_path).parent) if self._uis_path else str(self.root)
         path, _ = QFileDialog.getOpenFileName(
             self, "导入 UIS 跟踪表", start, "Excel 文件 (*.xlsx *.xlsm)")
         if not path:
             return
-        try:
-            rows, warn = load_uis(path)
-        except Exception as e:                      # 文件损坏、不是 Excel 等
-            Msg.warn(self, "导入失败", f"读取 Excel 出错：\n{_err_text(e)}")
+        self._uis_path_pending = path
+        self.btn_uis_import.setEnabled(False)
+        w = Worker(load_uis, path)
+        w.done.connect(self._on_uis_loaded, Qt.ConnectionType.QueuedConnection)
+        self._uis_worker = w
+        w.start()
+
+    def _on_uis_loaded(self, result, err):
+        if not alive(self):
             return
+        self.btn_uis_import.setEnabled(True)
+        path = self._uis_path_pending
+        if err is not None:                         # 文件损坏、不是 Excel 等
+            Msg.warn(self, "导入失败", f"读取 Excel 出错：\n{_err_text(err)}")
+            return
+        rows, warn = result
         if not rows:
             Msg.warn(self, "导入失败", warn[0] if warn else "没有读到有效数据行。")
             return
@@ -1722,6 +1743,8 @@ class SrmPage(QWidget):
 
     # ---------- 导出 / 设置 ----------
     def export_excel(self):
+        if self._export_busy():
+            return
         if not self._summary:
             Msg.info(self, "导出", "还没有数据，请先同步。")
             return
@@ -1733,12 +1756,50 @@ class SrmPage(QWidget):
         if keep is not None and not keep:
             Msg.info(self, "导出", "当前筛选条件下没有零件，请先调整筛选。")
             return
+        self._start_export(path, scope, keep)
+
+    def _export_busy(self) -> bool:
+        w = getattr(self, "_export_worker", None)
+        return w is not None and w.isRunning()
+
+    @staticmethod
+    def _export_bg(store_path, path, keep, stage="", name=""):
+        """子线程导出：新建独立 Store 连接（主线程的 sqlite 连接不能跨线程用），用完即关。"""
+        store = Store(store_path)
         try:
-            export_mod.export(self.store, path, keep=keep)
-        except Exception as e:
-            Msg.warn(self, "导出失败", _err_text(e))
+            if stage:
+                export_mod.export_item_list(store, stage, name, path, keep=keep)
+            else:
+                export_mod.export(store, path, keep=keep)
+        finally:
+            store.close()
+
+    def _start_export(self, path, scope, keep, stage="", name=""):
+        """后台导出：两个导出按钮一起禁用防重复，成功/失败弹窗在完成回调里照旧弹。"""
+        if self._export_busy():
             return
-        Msg.info(self, "导出完成", f"已导出到：\n{path}\n\n{scope}")
+        self._export_ctx = (path, scope, bool(stage))
+        self.btn_export.setEnabled(False)
+        self.btn_export_item.setEnabled(False)
+        w = Worker(self._export_bg, self.store.path, path, keep, stage, name)
+        w.done.connect(self._on_export_done, Qt.ConnectionType.QueuedConnection)
+        self._export_worker = w
+        w.start()
+
+    def _on_export_done(self, _result, err):
+        if not alive(self):
+            return
+        self.btn_export.setEnabled(True)
+        self.btn_export_item.setEnabled(True)
+        path, scope, is_item = self._export_ctx or ("", "", False)
+        self._export_ctx = None
+        if err is not None:
+            Msg.warn(self, "导出失败", _err_text(err))
+            return
+        if is_item:
+            Msg.info(self, "导出完成", f"已导出：\n{path}\n\n本表只列该事项未完成的零件。\n{scope}")
+        else:
+            Msg.info(self, "导出完成", f"已导出到：\n{path}\n\n{scope}")
 
     def open_settings(self):
         dlg = SrmSettingsDialog(self.cfg, self)

@@ -11,15 +11,49 @@
   · 内置 Linkrod 6 条标准特性作为参考页，可直接复制
 
 与界面无关，可独立测试。
+
+openpyxl（会间接加载 NumPy）延迟到真正生成 / 解析工作簿时才加载，
+HEADERS / SAMPLE_ROWS 等常量可独立使用，不拖慢启动。
 """
+from __future__ import annotations
+
 from datetime import date as _date, datetime as _datetime
 from pathlib import Path
 
-from openpyxl import Workbook, load_workbook
-from openpyxl.comments import Comment
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from openpyxl.utils import get_column_letter
-from openpyxl.worksheet.datavalidation import DataValidation
+
+def _load_openpyxl() -> None:
+    """首次读写工作簿时才加载 openpyxl，并注入模块全局（含样式常量）。"""
+    global Workbook, load_workbook, Comment, Alignment, Border, Font
+    global PatternFill, Side, get_column_letter, DataValidation
+    global HDR_FILL, HDR_FONT, REQ_FONT, THIN, BORDER
+    if "Workbook" in globals():
+        return
+    from openpyxl import Workbook, load_workbook
+    from openpyxl.comments import Comment
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet.datavalidation import DataValidation
+
+    HDR_FILL = PatternFill('solid', fgColor='1F3A52')
+    HDR_FONT = Font(color='FFFFFF', bold=True, size=10)
+    REQ_FONT = Font(color='FFD08A', bold=True, size=10)
+    THIN = Side(style='thin', color='B8C4CE')
+    BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
+
+
+# 依赖 openpyxl 的公开名：外部访问时经模块 __getattr__ 懒加载（PEP 562）
+_LAZY_NAMES = ("HDR_FILL", "HDR_FONT", "REQ_FONT", "THIN", "BORDER")
+
+
+def __getattr__(name: str):
+    if name in _LAZY_NAMES:
+        _load_openpyxl()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_NAMES))
 
 HEADERS = [
     # (列名, 宽度, 批注, 必填)
@@ -61,19 +95,13 @@ def _guard_cell(cell):
         cell.quotePrefix = True
 
 
-HDR_FILL = PatternFill('solid', fgColor='1F3A52')
-HDR_FONT = Font(color='FFFFFF', bold=True, size=10)
-REQ_FONT = Font(color='FFD08A', bold=True, size=10)
-THIN = Side(style='thin', color='B8C4CE')
-BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
-
-
 def build_template(path: Path, rows: list[dict] | None = None) -> Path:
     """按规格生成申请单工作簿，返回保存路径。
 
     rows 为空时用示例行（供供应商填写的空白模板）；
     传入 items 时按当前表格内容逐行写入，用于存档或发给别人继续改。
     """
+    _load_openpyxl()
     wb = Workbook()
     ws = wb.active
     ws.title = '报告清单'
@@ -230,6 +258,7 @@ def parse_workbook(path: Path) -> dict:
 
     表头行自动定位（找含「零件号」的行），避免用户插行导致错位。
     """
+    _load_openpyxl()
     wb = load_workbook(path, data_only=True)
     ws = None
     for name in wb.sheetnames:

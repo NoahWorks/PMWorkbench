@@ -37,6 +37,7 @@ class KpiCard(QFrame):
         self.setObjectName("card")
         self.setMinimumHeight(88)
         self._clickable = False
+        self._label_text = label
         # 有强调色的卡片在左侧加一道 3px 竖条：数字染色不够醒目，
         # 加竖条后六块 KPI 一眼能分出哪两块需要立刻处理
         if accent:
@@ -69,15 +70,31 @@ class KpiCard(QFrame):
         self._clickable = True
         # 换成可点卡片的样式名，鼠标悬停时边框会变蓝，提示这里能点
         self.setObjectName("cardClick")
-        self.setStyleSheet("")
+        # 键盘可达：能 Tab 到、读屏能念出名字、Enter/空格触发（见 keyPressEvent）。
+        # 焦点边框只能补在卡片本地样式里（全局 cardClick 样式在 theme.py）；
+        # danger 竖条是全局 border-left，本地 border 简写会把它冲掉，聚焦时要补回
+        focus = f"QFrame#cardClick:focus {{ border: 1px solid {C['accent']};"
+        if self.property("tone") == "danger":
+            focus += f" border-left: 3px solid {C['danger']};"
+        self.setStyleSheet(focus + " }")
         self.style().unpolish(self)
         self.style().polish(self)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName(self._label_text)
 
     def mousePressEvent(self, e):
         if self._clickable:
             self.clicked.emit()
         super().mousePressEvent(e)
+
+    def keyPressEvent(self, e):
+        if self._clickable and e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter,
+                                            Qt.Key.Key_Space):
+            self.clicked.emit()
+            e.accept()
+            return
+        super().keyPressEvent(e)
 
 
 def _field(row, key: str) -> str:
@@ -184,20 +201,27 @@ class DayDialog(QDialog):
         if kind == "todo":
             b = QPushButton("标记完成")
             b.setObjectName("ghost")
-            b.clicked.connect(lambda _c=False, i=tid: self._done(i))
+            b.clicked.connect(lambda _c=False, i=tid, btn=b, lab=t: self._done(i, btn, lab))
             h.addWidget(b, 0, Qt.AlignmentFlag.AlignTop)
         return box
 
-    def _done(self, tid: str):
+    def _done(self, tid: str, btn: QPushButton, lab: QLabel):
         t = next((x for x in self.todos.items if x.id == tid), None)
-        if t is None:
+        if t is None or t.done:
             return
         # 用软件自己的消息框：系统的问询框是原生样式，和其他对话框不一致
         if not Msg.ask(self, "完成待办", f"确认将该待办标记为已完成？\n\n{t.text}", yes="标记完成"):
             return
         self.todos.toggle(tid)
         self.changed = True
-        self.accept()
+        # 不强制关闭：当天多条待办可一条条处理完再关。这一行就地变成已完成样子，
+        # 调用方在对话框关闭后靠 changed 刷新（_show_day 不看 accept/reject 结果）
+        btn.setText("已完成")
+        btn.setEnabled(False)
+        font = lab.font()
+        font.setStrikeOut(True)
+        lab.setFont(font)
+        lab.setStyleSheet(f"color: {C['text_faint']}; border: none;")
 
 
 class TodoDialog(QDialog):
@@ -601,15 +625,20 @@ class DashboardPage(QWidget):
                     sub += f"　·　期后 {a['later']}"
                 sub += f"　·　{p['project'] or '—'}"
                 mine = todo_by_part.pop(part, [])
+                later_todo = 0
                 for t in mine:
                     d = t.due_date or today
                     evs.append(Ev(day=max(d, today), text=t.text, tid=t.id, raw=[t]))
                     if d < today:
                         a["overdue"] += 1
                         a["odates"].append(d)
+                    elif d > end:      # 30 天外画不出来，与 SRM 事项一样在行里标注期后数
+                        later_todo += 1
                 if mine:
                     evs.sort(key=lambda e: e.day)
                     sub += f"　·　待办 {len(mine)}"
+                    if later_todo:
+                        sub += f"（期后 {later_todo}）"
                 od = max(a["odates"]) if a["odates"] else None
                 rows.append(Row(label=label, sub=sub, part_no=part, events=evs,
                                 overdue_n=a["overdue"], open_total=a["open"],
@@ -628,27 +657,34 @@ class DashboardPage(QWidget):
             uniq = list({t.id: t for t in ts}.values())
             if not uniq:
                 continue
-            evs, over = [], 0
+            evs, over, later_todo = [], 0, 0
             for t in uniq:
                 d = t.due_date or today
                 evs.append(Ev(day=max(d, today), text=t.text, tid=t.id, raw=[t]))
                 if d < today:
                     over += 1
+                elif d > end:
+                    later_todo += 1
             evs.sort(key=lambda e: e.day)
-            extra.append(Row(label=pn, sub=f"待办 {len(uniq)} 项", part_no=pn, events=evs,
+            sub = f"待办 {len(uniq)} 项" + (f"（期后 {later_todo}）" if later_todo else "")
+            extra.append(Row(label=pn, sub=sub, part_no=pn, events=evs,
                              overdue_n=over, open_total=0,
                              overdue_last=f"{max((t.due_date for t in uniq if t.due_date), default=today):%m-%d}"))
         if orphans:
             evs = []
             late: list[date] = []
+            later_todo = 0
             for t in orphans:
                 d = t.due_date or today
                 evs.append(Ev(day=max(d, today), text=t.text, tid=t.id, raw=[t]))
                 if d < today:
                     late.append(d)
+                elif d > end:
+                    later_todo += 1
             evs.sort(key=lambda e: e.day)
             # 未关联项目的待办同样要标出逾期，否则逾期的事在这一行上看不出来
-            extra.append(Row(label="未关联项目的待办", sub=f"{len(orphans)} 项未完成",
+            sub = f"{len(orphans)} 项未完成" + (f"（期后 {later_todo}）" if later_todo else "")
+            extra.append(Row(label="未关联项目的待办", sub=sub,
                              events=evs, overdue_n=len(late),
                              overdue_last=f"{max(late):%m-%d}" if late else ""))
         rows = extra + rows
@@ -656,7 +692,10 @@ class DashboardPage(QWidget):
         self.canvas.set_data(rows, today, end, daily_end)
         self._n_parts = len([r for r in rows if r.part_no])
         self._n_over = sum(r.overdue_n for r in rows if r.part_no)
-        self._n_due = sum(len(r.events) for r in rows if r.part_no)
+        # 期内时间点只数 30 天内真正画出来的（与 TimelineCanvas 的绘制范围一致）：
+        # 期后待办的事件也在 events 里，全数进去会把「期内」虚报
+        self._n_due = sum(1 for r in rows if r.part_no
+                          for e in r.events if today <= e.day <= end)
         self._update_range_text()
 
     # ---------------------------------------------------------------- 待办

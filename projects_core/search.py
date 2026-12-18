@@ -62,12 +62,18 @@ class SearchService:
             known = {p.id for p in projects}
             extra: dict[int, Project] = {}
             rejected: set[int] = set()        # 不存在/被过滤/超上限的项目，不留 hits
-            for r in self.db.search_file_rows(expr):
+            file_rows = self.db.search_file_rows(expr)
+            # 只在文件名上命中的项目先批量取回（旧版逐个 get_project 是 N+1）；
+            # 下面的判定仍按文件行原顺序逐条进行，上限/过滤的取舍与旧版一致。
+            extra_ids = list(dict.fromkeys(
+                r["project_id"] for r in file_rows if r["project_id"] not in known))
+            prefetched = self._get_projects(extra_ids)
+            for r in file_rows:
                 pid = r["project_id"]
                 if pid in rejected:
                     continue
                 if pid not in known and pid not in extra:
-                    p = self.db.get_project(pid)
+                    p = prefetched.get(pid)
                     if p is None or (status and p.status != status) \
                             or (customer and p.customer != customer):
                         rejected.add(pid)
@@ -86,6 +92,20 @@ class SearchService:
                     h.samples.append(r["filename"])
             projects += sorted(extra.values(), key=lambda p: -hits[p.id].count)
         return projects, hits
+
+    def _get_projects(self, project_ids: list[int]) -> dict[int, Project]:
+        """批量取项目；数据源没有批量接口时退回逐个取（保持鸭子类型兼容）。"""
+        if not project_ids:
+            return {}
+        batch = getattr(self.db, "get_projects", None)
+        if callable(batch):
+            return batch(project_ids)
+        out = {}
+        for pid in project_ids:
+            p = self.db.get_project(pid)
+            if p is not None:
+                out[pid] = p
+        return out
 
     def search_files(self, query: str) -> list[FileEntry]:
         """按文件名搜文件（附所属项目）。"""

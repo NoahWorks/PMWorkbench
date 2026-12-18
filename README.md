@@ -75,3 +75,36 @@
   网络不通时可手动 `_env\Scripts\python -m pip install -r requirements.txt`；
 - **杀毒软件拦截**：把安装目录加入白名单（更新脚本会替换本目录文件）；
 - **更新失败**：确认安装目录有写权限，且 `Update.ps1`、`Update.bat` 未被删除。
+
+## 开发与发版（维护者）
+
+仓库里 `tests/`、`tools/`、`.github/` 是开发文件，不进发布包；发布包只含
+`Update.ps1` 清单里的代码目录与文件（`projects_core/`、`projects_ui/`、
+`assets/`、`docs/` 及根目录脚本）。
+
+```powershell
+# 准备开发环境（Python 3.11–3.13）
+py -3.12 -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+
+# 跑全部测试（界面测试用 offscreen，不弹窗）
+$env:QT_QPA_PLATFORM = "offscreen"
+.venv\Scripts\python -m unittest discover -s tests -v
+
+# 校验发布清单 / 打包（输出 PMWorkbench_v<版本>.zip 并打印 SHA256）
+.venv\Scripts\python tools\make_release.py --check
+.venv\Scripts\python tools\make_release.py
+```
+
+push 和 PR 会自动跑 CI（`.github/workflows/tests.yml`，Ubuntu + Windows、
+Python 3.12，含 `Update.ps1` 语法检查与发布清单校验）。
+
+发版步骤：
+
+1. 改 `projects_core/app_version.py` 的 `__version__` 与 `BUILD_DATE`，
+   新增 `docs/更新说明_v<版本>.txt`；
+2. 跑全部测试，`tools\make_release.py` 打包，记下输出的 SHA256；
+3. 提交并合并到 `main`，在 GitHub 建 tag 为 `v<版本>` 的 Release，
+   把 zip 作为附件上传（文件名必须是 `PMWorkbench_v<版本>.zip`，
+   老用户的自动更新靠它识别新版本）；
+4. 在一台 Windows 上用旧版本实机验证：软件内自动更新、`Start.bat` 冷启动。

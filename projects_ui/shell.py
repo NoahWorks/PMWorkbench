@@ -104,6 +104,11 @@ class ShellWindow(FramelessWindow):
         self.settings = AppSettings(self.root)
         self.archiver = ReportArchiver(db, Archiver(db, self.root), self.root)
         self.soffice: str | None = None
+        self._soffice_known = False    # set_soffice 是否已下发过（懒构建的页要补下发）
+        self._soffice_pending = False  # 是否还在后台查找 LibreOffice
+        self._exporting = False        # 周报/月报导出防重入（后台 Worker 期间禁用按钮）
+        self._export_worker = None
+        self._export_ctx: tuple[str, str] = ("周报", "")
         self._office_threads: list = []
         self._update_checking = False   # 检查更新防重入：同时只跑一个
         self._office_probes: list = []
@@ -196,45 +201,24 @@ class ShellWindow(FramelessWindow):
         except Exception as exc:      # noqa: BLE001  交给 app 层留底并提示，不直接崩溃
             raise StoreOpenError(srm_path, exc) from exc
         self.todo_store = TodoStore(self.root)
-        dashboard = DashboardPage(db, self.root, todo_store=self.todo_store)
-        dashboard.set_ship_store(self.ship_store)
-        shipping = ShippingPage(self.ship_store, db)
-        shipping.set_services(self.archiver, self.settings)
-        shipping.set_srm_store(self.srm_store)
-        cpk = CpkPage(db, self.archiver, srm_store=self.srm_store)
-        srm = SrmPage(db, self.root, srm_store=self.srm_store)
-        self.pages: dict[str, QWidget] = {
-            "srm": srm,
-            "dashboard": dashboard,
-            "projects": MainWindow(db, self.root, srm_store=self.srm_store),
-            "molds": MoldPage(self.root, self.db),
-            "shipping": shipping,
-            "cpk": cpk,
-        }
-        self.pages["projects"].project_deleted.connect(self._on_project_deleted)
-        for page in self.pages.values():
-            page.version = self.version
+        # 页面懒构建：启动时只放占位控件进页面栈（顺序与 NAV_ITEMS 一致），
+        # 首次切到某页才真正构建（见 _page），没打开过的页不占启动时间。
+        # self.pages 只含已构建的页；纯刷新/比较类逻辑只处理已构建页，
+        # 不要为了刷新把没打开过的页构建出来。
+        self.pages: dict[str, QWidget] = {}
+        self._placeholders: dict[str, QWidget] = {}
         self.stack = QStackedWidget()
         for key, _ in NAV_ITEMS:
-            self.stack.addWidget(self.pages[key])
+            placeholder = QWidget()
+            self._placeholders[key] = placeholder
+            self.stack.addWidget(placeholder)
         layout.addWidget(self.stack, 1)
 
-        # 在待办弹窗里新建了项目：项目库跟着刷新，否则看不到新项目
-        dashboard.projects_changed.connect(self._on_project_created_elsewhere)
-        dashboard.open_project_requested.connect(self._jump_to_project)
-        dashboard.open_shipping_requested.connect(self._jump_to_ship)
-        # 生成的报告归档进项目后：项目库与时间线跟着刷新
-        cpk.archived.connect(self._on_archived)
-        shipping.archived.connect(self._on_archived)
-        self.pages["projects"].synced.connect(self._refresh_current)
-        srm.open_project_requested.connect(self._jump_to_part)
-        dashboard.set_srm_store(self.srm_store)
-        dashboard.open_part_requested.connect(self._show_part_in_srm)
-        dashboard.k_srm.clicked.connect(self._go_srm)
-        # 门户同步完成后，项目库详情里的门户进度要跟着更新
-        srm.synced.connect(self._refresh_projects_page)
-
         self._build_menu()
+        if self._portal_shown:
+            # 例外：门户启用时急切构建门户页——它构造时就启动自动同步定时器，
+            # 哪怕上次停在别的页，启动后也要照常自动同步，行为不能变。
+            self._page("srm")
         self.switch_to("srm")       # 门户隐藏时 switch_to 会自动改到时间线页
         self._restore_window_state()   # 恢复上次的窗口大小与所在页面（会覆盖上面的默认页）
         self.resolve_office()       # 后台找 LibreOffice，不拖慢启动
@@ -247,9 +231,80 @@ class ShellWindow(FramelessWindow):
         self.switch_to("srm")
 
     def _refresh_projects_page(self) -> None:
+        # 纯刷新：项目库没构建过就不构建（它下次打开时会自己读最新数据）
         refresh = getattr(self.pages.get("projects"), "refresh", None)
         if callable(refresh):
             refresh()
+
+    # ---------- 页面懒构建 ----------
+    def _page(self, key: str) -> QWidget:
+        """取页面，首次调用才构建：替换同索引的占位控件、挂版本号、连信号。
+
+        用户动作/跳转类入口走这里（切页、菜单命令、搜索跳转）；
+        纯刷新/比较类逻辑不要走这里，直接查 self.pages.get(key)。
+        """
+        page = self.pages.get(key)
+        if page is not None:
+            return page
+        page = self._build_page(key)
+        page.version = self.version
+        self.pages[key] = page
+        index = next(i for i, (k, _) in enumerate(NAV_ITEMS) if k == key)
+        placeholder = self._placeholders.pop(key, None)
+        was_current = placeholder is not None and self.stack.currentWidget() is placeholder
+        if placeholder is not None:
+            self.stack.removeWidget(placeholder)
+            placeholder.deleteLater()
+        self.stack.insertWidget(index, page)   # 保持与 NAV_ITEMS 相同的栈索引
+        if was_current:
+            self.stack.setCurrentWidget(page)
+        self._connect_page(key, page)
+        if key in ("cpk", "shipping") and self._soffice_known:
+            # LibreOffice 已查到（或正在查）：补下发给刚构建的页
+            page.set_soffice(self.soffice, self._soffice_pending)
+        return page
+
+    def _build_page(self, key: str) -> QWidget:
+        """按原构造参数建一页（共享的 store/服务只在外壳建一份，各页共用）。"""
+        if key == "srm":
+            return SrmPage(self.db, self.root, srm_store=self.srm_store)
+        if key == "dashboard":
+            page = DashboardPage(self.db, self.root, todo_store=self.todo_store)
+            page.set_ship_store(self.ship_store)
+            page.set_srm_store(self.srm_store)
+            return page
+        if key == "projects":
+            return MainWindow(self.db, self.root, srm_store=self.srm_store)
+        if key == "molds":
+            return MoldPage(self.root, self.db)
+        if key == "shipping":
+            page = ShippingPage(self.ship_store, self.db)
+            page.set_services(self.archiver, self.settings)
+            page.set_srm_store(self.srm_store)
+            return page
+        if key == "cpk":
+            return CpkPage(self.db, self.archiver, srm_store=self.srm_store)
+        raise KeyError(key)
+
+    def _connect_page(self, key: str, page: QWidget) -> None:
+        """页面构建时才连它自己的信号（原来在 __init__ 里一次性全连）。"""
+        if key == "dashboard":
+            # 在待办弹窗里新建了项目：项目库跟着刷新，否则看不到新项目
+            page.projects_changed.connect(self._on_project_created_elsewhere)
+            page.open_project_requested.connect(self._jump_to_project)
+            page.open_shipping_requested.connect(self._jump_to_ship)
+            page.open_part_requested.connect(self._show_part_in_srm)
+            page.k_srm.clicked.connect(self._go_srm)
+        elif key == "projects":
+            page.project_deleted.connect(self._on_project_deleted)
+            page.synced.connect(self._refresh_current)
+        elif key == "srm":
+            page.open_project_requested.connect(self._jump_to_part)
+            # 门户同步完成后，项目库详情里的门户进度要跟着更新
+            page.synced.connect(self._refresh_projects_page)
+        elif key in ("cpk", "shipping"):
+            # 生成的报告归档进项目后：项目库与时间线跟着刷新
+            page.archived.connect(self._on_archived)
 
     # ---------- 菜单栏 ----------
     def _build_menu(self):
@@ -318,11 +373,11 @@ class ShellWindow(FramelessWindow):
 
     def _menu_new_project(self):
         self.switch_to("projects")
-        self.pages["projects"]._new_project()
+        self._page("projects")._new_project()
 
     def _menu_import_srm(self):
         self.switch_to("projects")
-        self.pages["projects"]._import_from_srm()
+        self._page("projects")._import_from_srm()
 
     def _menu_import_excel(self):
         """从 Excel 汇总表批量建项目：表头见 帮助 -> 导入模板说明。"""
@@ -332,6 +387,12 @@ class ShellWindow(FramelessWindow):
         if not path:
             return
         from projects_core import excel_import
+        # 保持同步、不丢后台：import_excel 用的是主线程的 db 连接（sqlite 连接
+        # 不能跨线程用），且读表、按现有项目去重、逐行写入是交织的。子线程另开
+        # ProjectDatabase 虽能靠 WAL 并发写，但数据版本号取自主连接的
+        # total_changes，后台写完版本号不变、其它页会按「没变化」跳过刷新；
+        # 导入期间用户再改项目还可能与去重快照竞态重复建档。导入表通常不大，
+        # 宁可保守同步。
         try:
             count, skipped = excel_import.import_excel(self.db, path)
         except ImportError:
@@ -346,8 +407,8 @@ class ShellWindow(FramelessWindow):
             Msg.error(self, "导入失败", f"读取「{Path(path).name}」时出错：\n{exc}")
             return
         if count:
-            self.switch_to("projects")
-            self.pages["projects"].refresh(force=True)
+            self.switch_to("projects")   # 切页已刷新一次
+            self._page("projects").refresh()
         text = f"导入 {count} 个项目。"
         if skipped:
             text += f"\n\n以下 {len(skipped)} 行被跳过：\n" + "\n".join(skipped[:10])
@@ -386,11 +447,13 @@ class ShellWindow(FramelessWindow):
     def _open_global_search(self):
         """跨项目、门户、模具、发货、报告与待办的统一搜索入口。"""
         from projects_core.global_search import GlobalSearchService
+        from projects_core.molds import MoldStore
         from projects_ui.global_search_dialog import GlobalSearchDialog
         service = GlobalSearchService(
             self.db, srm_store=self.srm_store, ship_store=self.ship_store,
             report_archiver=self.archiver, todo_store=self.todo_store,
-            mold_store=self.pages["molds"].store)
+            # 只为搜索读模具数据：直接建 MoldStore，不要顺带构建整个模具页
+            mold_store=MoldStore(self.root))
         dialog = GlobalSearchDialog(service, self)
         dialog.navigate.connect(self._navigate_search_result)
         dialog.exec()
@@ -401,11 +464,11 @@ class ShellWindow(FramelessWindow):
             return
         if target == "srm":
             self.switch_to("srm")
-            self.pages["srm"].focus_item(location)
+            self._page("srm").focus_item(location)
             return
         if target == "molds" and location.get("mold_id"):
             self.switch_to("molds")
-            self.pages["molds"].select_mold(location["mold_id"])
+            self._page("molds").select_mold(location["mold_id"])
             return
         if target == "shipping" and location.get("ship_id"):
             self._jump_to_ship(location["ship_id"])
@@ -431,7 +494,9 @@ class ShellWindow(FramelessWindow):
         改为先把数据版本号加一，页面的版本号短路自然失效。
         """
         self.version.extra += 1
-        self.pages["projects"].refresh()
+        page = self.pages.get("projects")   # 没构建过就不为刷新构建，打开时自会读新数据
+        if page is not None:
+            page.refresh()
 
     def _check_update(self, silent: bool = False, auto: bool = False):
         """从开发者仓库检查更新（后台线程，不卡界面）。
@@ -554,7 +619,8 @@ class ShellWindow(FramelessWindow):
                                   (self.btn_mobile, "手机看板", "看"),
                                   (self.btn_weekly, "导出周报", "报"),
                                   (self.btn_settings, "设置", "设")):
-            btn.setText(short if collapsed else label)
+            if not (btn is self.btn_weekly and getattr(self, "_exporting", False)):
+                btn.setText(short if collapsed else label)   # 导出中保持「生成中…」
             self._repolish(btn, collapsed)
         if hasattr(self, "act_sidebar"):
             self.act_sidebar.setChecked(not collapsed)
@@ -567,11 +633,10 @@ class ShellWindow(FramelessWindow):
 
     # ---------- 供外部使用 ----------
     def current_key(self) -> str:
-        """当前页面的 key，重建窗口时用来回到原页。"""
-        w = self.stack.currentWidget()
-        for k, page in self.pages.items():
-            if page is w:
-                return k
+        """当前页面的 key，重建窗口时用来回到原页。按栈索引算，占位页也算当前页。"""
+        index = self.stack.currentIndex()
+        if 0 <= index < len(NAV_ITEMS):
+            return NAV_ITEMS[index][0]
         return "srm"
 
     def resizeEvent(self, e):
@@ -599,7 +664,8 @@ class ShellWindow(FramelessWindow):
             except (TypeError, RuntimeError):
                 pass
         page = st.value("win/page", "", type=str)
-        if page and page in self.pages:
+        # 合法性按 NAV_ITEMS 判断：上次的页可能还没构建，switch_to 会触发构建
+        if page and any(page == key for key, _ in NAV_ITEMS):
             self.switch_to(page)
         # 侧栏收起状态：上次手动收起过就保持收起（窗口变窄自动收起的不会存到这里）
         saved_collapsed = str(st.value("win/nav_collapsed", "false")).lower()
@@ -612,11 +678,9 @@ class ShellWindow(FramelessWindow):
             st.setValue("win/geometry", self.saveGeometry())
         except RuntimeError:
             return
-        cur = self.stack.currentWidget()
-        for k, w in self.pages.items():
-            if w is cur:
-                st.setValue("win/page", k)
-                break
+        index = self.stack.currentIndex()   # 按栈索引存，占位页也存得下
+        if 0 <= index < len(NAV_ITEMS):
+            st.setValue("win/page", NAV_ITEMS[index][0])
         # 侧栏收起状态同样要记住：之前只有切外观时才带过去，关软件重开就丢了
         st.setValue("win/nav_collapsed", bool(getattr(self, "_nav_pref_collapsed", False)))
         st.sync()
@@ -651,7 +715,7 @@ class ShellWindow(FramelessWindow):
         mobile = getattr(self, "_mobile_dashboard_dlg", None)
         if mobile is not None:
             mobile.close()
-        for page in getattr(self, "pages", {}).values():
+        for page in getattr(self, "pages", {}).values():   # 只含已构建页，没打开过的不用收尾
             fn = getattr(page, "dispose", None)
             if callable(fn):
                 try:
@@ -810,8 +874,13 @@ class ShellWindow(FramelessWindow):
 
     def set_soffice(self, exe: str | None, pending=False):
         self.soffice = exe
-        self.pages["cpk"].set_soffice(exe, pending)
-        self.pages["shipping"].set_soffice(exe, pending)
+        self._soffice_known = True
+        self._soffice_pending = bool(pending)
+        # 只转发给已构建的页；没构建的在 _page 构建时按上面记的状态补下发
+        for key in ("cpk", "shipping"):
+            page = self.pages.get(key)
+            if page is not None:
+                page.set_soffice(exe, pending)
 
     def _open_mobile_dashboard(self):
         """打开手机只读快照；每次重新打开都会启动新服务并更换访问码。"""
@@ -836,6 +905,8 @@ class ShellWindow(FramelessWindow):
 
     def _export_weekly(self):
         """导出报表：默认 Excel 周报，可切换月报或 Markdown。"""
+        if self._exporting:
+            return                      # 已有一次导出在后台跑（按钮此时也是禁用状态）
         from PySide6.QtWidgets import QMenu
         menu = QMenu(self)
         act_week = menu.addAction("导出周报（Excel，带设计）")
@@ -864,34 +935,69 @@ class ShellWindow(FramelessWindow):
             return None
 
     def _export_report(self, period: str):
-        """生成带视觉设计的 Excel 报表并打开。"""
+        """生成带视觉设计的 Excel 报表并打开（后台生成，不卡界面）。"""
+        if self._exporting:
+            return
         from projects_core.excel_report import write_report
         try:
+            # 数据快照在主线程取：db / srm_store 是主线程的 sqlite 连接，
+            # 不能拿到子线程里用；快照是纯数据对象，子线程只负责排版写文件
+            projects = self.db.list_projects()
             ships = self.ship_store.list().get("items", [])
-            path = write_report(self.db.list_projects(), ships, self.root,
-                                period=period, srm_items=self._srm_items_for_report())
+            srm_items = self._srm_items_for_report()
         except Exception as exc:      # noqa: BLE001  生成失败原因给用户看
             from projects_core.errtext import explain
             Msg.error(self, f"{period}生成失败", explain(exc))
             return
-        Msg.info(self, f"{period}已生成",
-                 f"文件已保存到：\n{path}\n\n"
-                 "Excel 已按汇报格式排版：KPI 卡片、图表、状态色、打印按页宽缩放，"
-                 "可直接发给客户或打印。")
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+        self._start_export(
+            write_report, (projects, ships, self.root),
+            {"period": period, "srm_items": srm_items}, period,
+            "Excel 已按汇报格式排版：KPI 卡片、图表、状态色、打印按页宽缩放，"
+            "可直接发给客户或打印。")
 
     def _export_weekly_md(self):
-        """导出 Markdown 周报（兼容旧用法），并打开所在文件夹。"""
+        """导出 Markdown 周报（兼容旧用法），并打开所在文件夹（后台生成）。"""
+        if self._exporting:
+            return
         from projects_core.weekly import write_weekly
         try:
+            projects = self.db.list_projects()          # 主线程取快照，同上
             ships = self.ship_store.list().get("items", [])
-            path = write_weekly(self.db.list_projects(), ships, self.root)
         except Exception as exc:      # noqa: BLE001  生成失败原因给用户看
             from projects_core.errtext import explain
             Msg.error(self, "周报生成失败", explain(exc))
             return
-        Msg.info(self, "周报已生成",
-                 f"文件已保存到：\n{path}\n\n可以直接打开、复制内容或发到群里。")
+        self._start_export(write_weekly, (projects, ships, self.root), {},
+                           "周报", "可以直接打开、复制内容或发到群里。")
+
+    def _start_export(self, fn, args, kwargs, period: str, detail: str):
+        """把写文件丢到后台 Worker；期间禁用导出按钮防重复点击。"""
+        self._exporting = True
+        self._export_ctx = (period, detail)
+        self.btn_weekly.setEnabled(False)
+        self.btn_weekly.setText("生成中…")
+        self.show_notice(f"正在生成{period}，请稍候…", level="ok")
+        worker = Worker(fn, *args, **kwargs)
+        self._export_worker = worker
+        # 回调接绑定方法并排队到主线程（lambda 没有接收者，可能在子线程改界面）
+        worker.done.connect(self._export_done, Qt.ConnectionType.QueuedConnection)
+        worker.start()
+
+    def _export_done(self, path, error):
+        """导出完成（主线程）：恢复按钮，成功弹窗并打开文件，失败给可读原因。"""
+        from .widgets import alive
+        if not alive(self):
+            return
+        period, detail = self._export_ctx
+        self._exporting = False
+        self._export_worker = None
+        self.btn_weekly.setEnabled(True)
+        self.btn_weekly.setText("报" if self._nav_collapsed else "导出周报")
+        if error is not None:
+            from projects_core.errtext import explain
+            Msg.error(self, f"{period}生成失败", explain(error))
+            return
+        Msg.info(self, f"{period}已生成", f"文件已保存到：\n{path}\n\n{detail}")
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
     def _open_share(self):
@@ -922,7 +1028,7 @@ class ShellWindow(FramelessWindow):
     def _refresh_current(self):
         """数据在别处变了（后台同步、报告归档）：当前正显示的页面立即刷新；其它页面下次切过去时按版本号自动刷新。"""
         current = self.stack.currentWidget()
-        if current is self.pages["projects"]:
+        if current is self.pages.get("projects"):
             return                      # 项目页自己已经刷新过
         refresh = getattr(current, "refresh", None)
         if callable(refresh):
@@ -931,7 +1037,8 @@ class ShellWindow(FramelessWindow):
     def _on_archived(self):
         """报告归档进项目后：项目库和时间线都读一次新数据（数据没变化的页面会被版本号跳过，代价很小）。"""
         for key in ("projects", "dashboard"):
-            refresh = getattr(self.pages[key], "refresh", None)
+            # 只刷已构建的页，不要为了刷新把没打开过的页构建出来
+            refresh = getattr(self.pages.get(key), "refresh", None)
             if callable(refresh):
                 refresh()
 
@@ -962,21 +1069,22 @@ class ShellWindow(FramelessWindow):
     def switch_to(self, key: str):
         if key == "srm" and not self._portal_shown:
             key = "dashboard"
-        self.stack.setCurrentWidget(self.pages[key])
+        page = self._page(key)          # 首次切到才构建（占位控件被替换）
+        self.stack.setCurrentWidget(page)
         for k, btn in self.nav_buttons.items():
             btn.setChecked(k == key)
-        refresh = getattr(self.pages[key], "refresh", None)
+        refresh = getattr(page, "refresh", None)
         if callable(refresh):
             refresh()
 
     def _jump_to_project(self, project_id: int):
         self.switch_to("projects")
-        self.pages["projects"].select_project_by_id(project_id, rescan=False)
+        self._page("projects").select_project_by_id(project_id, rescan=False)
 
     def _show_part_in_srm(self, part_no: str):
         """时间线点零件：切到门户页并选中该零件。"""
         self.switch_to("srm")
-        self.pages["srm"].select_part(part_no)
+        self._page("srm").select_part(part_no)
 
     def _jump_to_part(self, part_no: str):
         """SRM 里双击零件：项目库有该零件则跳过去，没有则用 SRM 信息新建项目。"""
@@ -988,7 +1096,7 @@ class ShellWindow(FramelessWindow):
 
     def _create_project_from_srm(self, part_no: str):
         from projects_core.models import Part, Project
-        srm = self.pages["srm"]
+        srm = self._page("srm")
         a = next((x for x in srm._summary if x["part_no"] == part_no), None)
         if not a:
             Msg.info(self, "新建项目", f"未找到零件 {part_no} 的门户数据。")
@@ -996,11 +1104,11 @@ class ShellWindow(FramelessWindow):
         draft = Project(name=a["project"], customer="Valeo", status="在研",
                         parts=[Part(part_no=part_no, part_name=a["part_name"])])
         self.switch_to("projects")
-        self.pages["projects"].new_project_from_draft(draft)
+        self._page("projects").new_project_from_draft(draft)
 
     def _jump_to_ship(self, ship_id: str):
         self.switch_to("shipping")
-        self.pages["shipping"].focus_ship(ship_id)
+        self._page("shipping").focus_ship(ship_id)
 
 
 class NoticeBar(QLabel):
